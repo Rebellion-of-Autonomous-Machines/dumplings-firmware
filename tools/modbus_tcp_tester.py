@@ -35,6 +35,9 @@ INPUT_DRAIN_STATE = 77
 INPUT_HEATER_STATE = 78
 INPUT_VALVE_LOCK_SECONDS = 79
 INPUT_DRIVE_BASE = 80
+INPUT_UPPER_LEVEL = 95
+INPUT_AUTO_FILL_STATE = 96
+INPUT_AUTO_FILL_NEXT_SECONDS = 97
 REGS_PER_DRIVE = 5
 MODE_LOWER_BASE = 11
 MODE_RAISE_BASE = 14
@@ -454,7 +457,7 @@ class App:
         holding[REG_LOWER_TIME_MS : REG_COMMAND_DRIVE + 1] = self.read_regs(
             REG_LOWER_TIME_MS, REG_COMMAND_DRIVE - REG_LOWER_TIME_MS + 1
         )
-        inputs = [0] * (INPUT_DRIVE_BASE + DRIVE_COUNT * REGS_PER_DRIVE)
+        inputs = [0] * (INPUT_AUTO_FILL_NEXT_SECONDS + 1)
         inputs[INPUT_UPTIME_HOURS] = self.read_input_regs(
             INPUT_UPTIME_HOURS, 1
         )[0]
@@ -465,7 +468,10 @@ class App:
                 INPUT_TEMPERATURE_X10,
                 INPUT_VALVE_LOCK_SECONDS - INPUT_TEMPERATURE_X10 + 1,
             ),
-            (INPUT_DRIVE_BASE, DRIVE_COUNT * REGS_PER_DRIVE),
+            (
+                INPUT_DRIVE_BASE,
+                INPUT_AUTO_FILL_NEXT_SECONDS - INPUT_DRIVE_BASE + 1,
+            ),
         ):
             inputs[address : address + count] = self.read_input_regs(
                 address, count
@@ -525,8 +531,17 @@ class App:
             for requested_closed in (False, True):
                 allowed = (
                     startup_ready
-                    and remaining_seconds == 0
                     and int(requested_closed) != current_closed
+                    and (
+                        (valve_index == 0 and requested_closed)
+                        or (
+                            remaining_seconds == 0
+                            and (
+                                valve_index != 0
+                                or inputs[INPUT_UPPER_LEVEL] == 0
+                            )
+                        )
+                    )
                 )
                 self.valve_buttons[(valve_index, requested_closed)].state(
                     ["!disabled"] if allowed else ["disabled"]
@@ -596,8 +611,14 @@ class App:
             if temperature_raw == 0x8000
             else f"{self._to_i16(temperature_raw) / 10.0:.1f} C"
         )
+        error_text = (
+            "Upper level active while lower level is inactive"
+            if holding[REG_STAT_ERROR] == 1
+            else "None"
+        )
         self.values_var.set(
-            f"Mode={holding[REG_STAT_MODE]} Error={holding[REG_STAT_ERROR]} "
+            f"Mode={holding[REG_STAT_MODE]} "
+            f"Error={holding[REG_STAT_ERROR]} ({error_text}) "
             f"Uptime={inputs[INPUT_UPTIME_HOURS]} h "
             f"Protocol={holding[REG_PROTOCOL_VERSION]}\n"
             f"GlobalStatus=0x{global_status:04X} "
@@ -606,6 +627,9 @@ class App:
             f"HeaterInterlockOK={int(bool(global_status & (1 << 1)))} "
             f"HeaterBlocked={int(bool(global_status & (1 << 2)))}\n"
             f"WaterLevelOK={inputs[INPUT_FLOAT_SENSOR]} "
+            f"UpperLevel={inputs[INPUT_UPPER_LEVEL]} "
+            f"AutoFill={inputs[INPUT_AUTO_FILL_STATE]} "
+            f"NextCheck={inputs[INPUT_AUTO_FILL_NEXT_SECONDS]}s\n"
             f"VirtualEnds={inputs[INPUT_END_BASE:INPUT_END_BASE + 6]}\n"
             f"CommandResult={command_result} "
             f"({CMD_RESULT_TEXT.get(command_result, 'UNKNOWN')})\n"

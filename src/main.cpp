@@ -15,9 +15,13 @@ static const uint8_t I2C_SCL = 5;
 static const uint8_t RELAY_EXPANDER_1 = 0x24; // Channels 1-8
 static const uint8_t RELAY_EXPANDER_2 = 0x25; // Channels 9-16
 static const uint8_t INPUT_EXPANDER = 0x22;
-static const uint8_t FLOAT_SENSOR_PORT = 0;
 static const uint8_t FLOAT_SENSOR_BIT = 7;
+static const uint8_t UPPER_LEVEL_SENSOR_BIT = 6;
 static const bool FLOAT_SENSOR_ACTIVE_LOW = true;
+static const bool UPPER_LEVEL_ACTIVE_LOW = false;
+static const uint32_t UPPER_LEVEL_DEBOUNCE_MS = 3000;
+static const uint32_t AUTO_FILL_INTERVAL_MS = 20UL * 60UL * 1000UL;
+static const uint32_t MAX_FILL_OPEN_MS = 60UL * 1000UL;
 static const uint8_t DALLAS_PIN = 32;
 static const uint32_t TEMPERATURE_READ_INTERVAL_MS = 1000;
 static const uint8_t DRIVE_COUNT = 3;
@@ -110,7 +114,10 @@ enum ModbusInputReg : uint16_t {
   INPUT_DRAIN_STATE = 77,
   INPUT_HEATER_STATE = 78,
   INPUT_VALVE_LOCK_SECONDS = 79,
-  INPUT_DRIVE_BASE = 80
+  INPUT_DRIVE_BASE = 80,
+  INPUT_UPPER_LEVEL = 95,
+  INPUT_AUTO_FILL_STATE = 96,
+  INPUT_AUTO_FILL_NEXT_SECONDS = 97
 };
 
 enum ModbusCommand : uint16_t {
@@ -172,12 +179,21 @@ DriveConfig driveConfigs[DRIVE_COUNT] = {
 DriveState drives[DRIVE_COUNT];
 bool relayOn[RELAY_CHANNEL_COUNT] = {false};
 bool floatSensorActive = false;
+bool upperLevelActive = false;
+bool upperLevelRawActive = false;
+bool upperLevelCandidate = false;
+bool upperLevelConfirmed = false;
+bool upperSensorValid = false;
+uint32_t upperLevelCandidateAtMs = 0;
 uint8_t inputExpanderRaw = 0xFF;
 bool fillValveOn = false;
 bool drainValveOn = false;
 uint32_t valveChangedAtMs[2] = {0, 0};
 bool valveMotionStarted[2] = {false, false};
 bool startupInProgress = true;
+bool autoFillActive = false;
+bool autoFillTimeoutFault = false;
+uint32_t lastAutoFillCheckMs = 0;
 bool modbusReady = false;
 bool heaterOn = false;
 bool ethernetStarted = false;
@@ -366,12 +382,30 @@ void initInputExpander() {
 void updateFloatSensor() {
   Wire.requestFrom(INPUT_EXPANDER, static_cast<uint8_t>(1));
   if (Wire.available() < 1) {
+    floatSensorActive = false;
+    upperSensorValid = false;
+    upperLevelRawActive = false;
+    upperLevelConfirmed = false;
+    upperLevelCandidateAtMs = 0;
     return;
   }
 
   inputExpanderRaw = Wire.read();
+  upperSensorValid = true;
   bool bitState = bitRead(inputExpanderRaw, FLOAT_SENSOR_BIT);
   floatSensorActive = FLOAT_SENSOR_ACTIVE_LOW ? !bitState : bitState;
+  bool upperBitState = bitRead(inputExpanderRaw, UPPER_LEVEL_SENSOR_BIT);
+  bool upperSample = UPPER_LEVEL_ACTIVE_LOW ? !upperBitState : upperBitState;
+  upperLevelRawActive = upperSample;
+  uint32_t nowMs = millis();
+  if (upperLevelCandidateAtMs == 0 || upperSample != upperLevelCandidate) {
+    upperLevelCandidate = upperSample;
+    upperLevelCandidateAtMs = nowMs;
+  }
+  if (nowMs - upperLevelCandidateAtMs >= UPPER_LEVEL_DEBOUNCE_MS) {
+    upperLevelActive = upperLevelCandidate;
+    upperLevelConfirmed = true;
+  }
 }
 
 void updateDallasTemperature(uint32_t nowMs) {
@@ -469,6 +503,10 @@ void setFillValve(bool enabled) {
   if (changed) {
     valveChangedAtMs[0] = millis();
     valveMotionStarted[0] = true;
+    if (enabled) {
+      autoFillActive = false;
+      lastAutoFillCheckMs = valveChangedAtMs[0];
+    }
   }
   syncValveModbusRegisters();
 }
@@ -499,7 +537,18 @@ bool canChangeValve(uint8_t valveIndex, bool enabled) {
     return false;
   }
   bool currentState = valveIndex == 0 ? fillValveOn : drainValveOn;
-  return enabled != currentState && valveLockRemainingMs(valveIndex) == 0;
+  if (enabled == currentState) {
+    return false;
+  }
+  if (valveIndex == 0) {
+    if (enabled) {
+      return true;
+    }
+    return upperSensorValid && upperLevelConfirmed && !upperLevelActive &&
+           !upperLevelRawActive &&
+           valveLockRemainingMs(0) == 0;
+  }
+  return valveLockRemainingMs(valveIndex) == 0;
 }
 
 bool requestValveState(uint8_t valveIndex, bool enabled) {
@@ -525,8 +574,46 @@ uint16_t valveStatusBits() {
   return bits;
 }
 
+bool levelSensorConflict() {
+  return upperSensorValid && upperLevelRawActive && !floatSensorActive;
+}
+
 bool heaterInterlockOk() {
-  return floatSensorActive && fillValveOn && drainValveOn;
+  return floatSensorActive && !levelSensorConflict();
+}
+
+uint32_t autoFillNextCheckSeconds(uint32_t nowMs) {
+  uint32_t elapsedMs = nowMs - lastAutoFillCheckMs;
+  return elapsedMs >= AUTO_FILL_INTERVAL_MS ? 0 :
+         (AUTO_FILL_INTERVAL_MS - elapsedMs + 999) / 1000;
+}
+
+void updateAutoFill(uint32_t nowMs) {
+  if (!fillValveOn) {
+    if (!upperSensorValid || (upperLevelConfirmed && upperLevelActive)) {
+      setFillValve(true);
+      return;
+    }
+    if (nowMs - valveChangedAtMs[0] >= MAX_FILL_OPEN_MS) {
+      setFillValve(true);
+      autoFillTimeoutFault = true;
+      Serial.println("Fill timeout: valve closed, automatic refill disabled");
+      return;
+    }
+  }
+  if (startupInProgress || autoFillTimeoutFault || !upperSensorValid ||
+      !upperLevelConfirmed || !fillValveOn || !drainValveOn ||
+      autoFillNextCheckSeconds(nowMs) != 0) {
+    return;
+  }
+  if (upperLevelActive) {
+    lastAutoFillCheckMs = nowMs;
+    return;
+  }
+  if (requestValveState(0, false)) {
+    autoFillActive = true;
+    lastAutoFillCheckMs = nowMs;
+  }
 }
 
 void enforceHeaterInterlock() {
@@ -841,7 +928,7 @@ void syncModbusRegistersFromState() {
     }
   }
   mb.Hreg(REG_STAT_MODE, mode);
-  mb.Hreg(REG_STAT_ERROR, 0);
+  mb.Hreg(REG_STAT_ERROR, levelSensorConflict() ? 1 : 0);
   mb.Hreg(REG_LOWER_TIME_MS, clampU16(lowerTimeMs));
   mb.Hreg(REG_RAISE_FULL_TIME_MS, clampU16(raiseFullTimeMs));
   mb.Hreg(REG_RAISE_BEFORE_SHAKE_MS, clampU16(raiseBeforeShakeTimeMs));
@@ -854,7 +941,7 @@ void syncModbusRegistersFromState() {
     temperatureReg = floatToI16Reg(waterTemperatureC, 10.0f);
   }
   mb.Hreg(REG_HEATER_CONTROL, heaterOn ? 1 : 0);
-  mb.Hreg(REG_PROTOCOL_VERSION, 2);
+  mb.Hreg(REG_PROTOCOL_VERSION, 3);
 
   uint64_t uptimeHours = static_cast<uint64_t>(esp_timer_get_time()) / 3600000000ULL;
   mb.Ireg(INPUT_UPTIME_HOURS, uptimeHours > 65535 ? 65535 : static_cast<uint16_t>(uptimeHours));
@@ -886,6 +973,9 @@ void syncModbusRegistersFromState() {
     mb.Ireg(base + 3, clampU16(remainingStepMs(driveIndex)));
     mb.Ireg(base + 4, static_cast<uint16_t>(drives[driveIndex].position));
   }
+  mb.Ireg(INPUT_UPPER_LEVEL, upperSensorValid ? (upperLevelRawActive ? 1 : 0) : 2);
+  mb.Ireg(INPUT_AUTO_FILL_STATE, autoFillTimeoutFault ? 2 : (autoFillActive ? 1 : 0));
+  mb.Ireg(INPUT_AUTO_FILL_NEXT_SECONDS, clampU16(autoFillNextCheckSeconds(millis())));
 }
 
 void applyModbusWritableRegisters() {
@@ -1003,7 +1093,7 @@ bool readableInputRange(uint16_t address, uint16_t count) {
          (address >= INPUT_END_BASE && end <= INPUT_END_BASE + DRIVE_COUNT * 2) ||
          (address >= INPUT_RELAY_BASE && end <= INPUT_RELAY_BASE + RELAY_CHANNEL_COUNT) ||
          (address >= INPUT_TEMPERATURE_X10 && end <= INPUT_VALVE_LOCK_SECONDS + 1) ||
-         (address >= INPUT_DRIVE_BASE && end <= INPUT_DRIVE_BASE + DRIVE_COUNT * 5);
+         (address >= INPUT_DRIVE_BASE && end <= INPUT_AUTO_FILL_NEXT_SECONDS + 1);
 }
 
 Modbus::ResultCode validateModbusRequest(Modbus::FunctionCode function, const Modbus::RequestData data) {
@@ -1057,8 +1147,8 @@ Modbus::ResultCode validateModbusRequest(Modbus::FunctionCode function, const Mo
     }
     bool fillChanged = (value & 1U) != (fillValveOn ? 1U : 0U);
     bool drainChanged = ((value >> 1) & 1U) != (drainValveOn ? 1U : 0U);
-    if ((fillChanged && valveLockRemainingMs(0) != 0) ||
-        (drainChanged && valveLockRemainingMs(1) != 0)) {
+    if ((fillChanged && !canChangeValve(0, (value & 1U) != 0)) ||
+        (drainChanged && !canChangeValve(1, (value & 2U) != 0))) {
       return Modbus::EX_ILLEGAL_VALUE;
     }
     return Modbus::EX_SUCCESS;
@@ -1140,6 +1230,13 @@ String statusJson() {
   json += "\"ethernetLinkUp\":" + String(ETH.linkUp() ? "true" : "false") + ",";
   json += "\"ethernetIp\":\"" + ETH.localIP().toString() + "\",";
   json += "\"floatSensorActive\":" + String(floatSensorActive ? "true" : "false") + ",";
+  json += "\"upperLevelActive\":" + String(upperLevelRawActive ? "true" : "false") + ",";
+  json += "\"upperLevelValid\":" + String(upperSensorValid ? "true" : "false") + ",";
+  json += "\"upperLevelConfirmed\":" + String(upperLevelConfirmed ? "true" : "false") + ",";
+  json += "\"levelSensorConflict\":" + String(levelSensorConflict() ? "true" : "false") + ",";
+  json += "\"autoFillActive\":" + String(autoFillActive ? "true" : "false") + ",";
+  json += "\"autoFillTimeoutFault\":" + String(autoFillTimeoutFault ? "true" : "false") + ",";
+  json += "\"autoFillNextCheckSeconds\":" + String(autoFillNextCheckSeconds(millis())) + ",";
   json += "\"heaterAllowed\":" + String(heaterInterlockOk() ? "true" : "false") + ",";
   json += "\"inputRaw\":" + String(inputExpanderRaw) + ",";
   json += "\"temperatureC\":";
@@ -1217,6 +1314,8 @@ String generateHTML() {
       font-size: 14px;
     }
     .status b { color: var(--txt); }
+    .status.error { border-color: var(--down); background: #fef2f2; color: var(--down); font-weight: 700; }
+    .status.error[hidden] { display: none; }
     .buttons {
       display: grid;
       grid-template-columns: 1fr 1fr;
@@ -1280,11 +1379,20 @@ String generateHTML() {
   html += R"rawliteral(</b>, IP: <b id="ethernet-ip">)rawliteral";
   html += ETH.localIP().toString();
   html += R"rawliteral(</b>, Modbus TCP: 502</div>
-    <div class="status">&#1055;&#1086;&#1087;&#1083;&#1072;&#1074;&#1082;&#1086;&#1074;&#1099;&#1081; &#1076;&#1072;&#1090;&#1095;&#1080;&#1082;: <b id="float-sensor">)rawliteral";
+    <div class="status">Нижний датчик уровня: <b id="float-sensor">)rawliteral";
   html += floatSensorActive ? "ok" : "low";
-  html += R"rawliteral(</b>, RAW: <b id="input-raw">)rawliteral";
+  html += R"rawliteral(</b></div>
+    <div class="status">Верхний датчик уровня: <b id="upper-level">)rawliteral";
+  html += upperSensorValid ? (upperLevelRawActive ? "Достигнут" : "Ниже верхнего") : "Нет данных";
+  html += R"rawliteral(</b></div>
+    <div class="status">Общее сырое значение датчиков (RAW): <b id="input-raw">)rawliteral";
   html += String(inputExpanderRaw);
   html += R"rawliteral(</b></div>
+    <div id="level-error" class="status error" role="alert")rawliteral";
+  if (!levelSensorConflict()) {
+    html += " hidden";
+  }
+  html += R"rawliteral(>Ошибка датчиков уровня: верхний сработал, а нижний нет. Нагрев запрещён.</div>
     <div class="status">&#1058;&#1077;&#1084;&#1087;&#1077;&#1088;&#1072;&#1090;&#1091;&#1088;&#1072; &#1074;&#1086;&#1076;&#1099;: <b id="water-temperature">)rawliteral";
   html += isnan(waterTemperatureC) ? "N/A" : String(waterTemperatureC, 2);
   html += R"rawliteral(</b> &#176;C, Dallas: <b id="dallas-count">)rawliteral";
@@ -1311,6 +1419,8 @@ String generateHTML() {
             <button id="fill-open" class="valve-off" type="submit">&#1054;&#1090;&#1082;&#1088;&#1099;&#1090;&#1100;</button>
           </form>
         </div>
+        <div class="status">Автодолив: <b id="auto-fill-status">Ожидание</b></div>
+        <div class="status">До проверки: <b id="auto-fill-next">0</b> с</div>
       </article>
       <article class="panel">
         <h2>&#1057;&#1083;&#1080;&#1074; &#1074;&#1086;&#1076;&#1099;</h2>
@@ -1487,6 +1597,10 @@ String generateHTML() {
         document.getElementById('float-sensor').textContent = status.floatSensorActive
           ? '\u0412\u043e\u0434\u0430 \u043d\u0430 \u043d\u0443\u0436\u043d\u043e\u043c \u0443\u0440\u043e\u0432\u043d\u0435'
           : '\u0412\u043e\u0434\u044b \u043d\u0435\u0434\u043e\u0441\u0442\u0430\u0442\u043e\u0447\u043d\u043e';
+        document.getElementById('upper-level').textContent = !status.upperLevelValid
+          ? 'Нет данных с датчика'
+          : status.upperLevelActive ? 'Верхний уровень достигнут' : 'Ниже верхнего уровня';
+        document.getElementById('level-error').hidden = !status.levelSensorConflict;
         document.getElementById('input-raw').textContent = `0x${status.inputRaw.toString(16).padStart(2, '0').toUpperCase()}`;
         document.getElementById('water-temperature').textContent = status.temperatureC === null
           ? 'N/A'
@@ -1500,10 +1614,18 @@ String generateHTML() {
           : '\u041e\u0442\u043a\u0440\u044b\u0442';
         document.getElementById('fill-lock').textContent = status.fillValveLockSeconds;
         document.getElementById('drain-lock').textContent = status.drainValveLockSeconds;
+        document.getElementById('auto-fill-status').textContent = status.autoFillTimeoutFault
+          ? 'Ошибка: верхний уровень не достигнут за 1 минуту; автодолив отключён до перезапуска'
+          : status.autoFillActive ? 'Подливает воду'
+          : status.upperLevelValid && status.upperLevelActive
+            ? 'Верхний уровень уже достигнут: открытие залива запрещено'
+          : 'Ожидание';
+        document.getElementById('auto-fill-next').textContent = status.autoFillNextCheckSeconds;
         document.getElementById('fill-close').disabled =
-          !status.startupReady || status.fillValveOn || status.fillValveLockSeconds > 0;
+          !status.startupReady || status.fillValveOn;
         document.getElementById('fill-open').disabled =
-          !status.startupReady || !status.fillValveOn || status.fillValveLockSeconds > 0;
+          !status.startupReady || !status.fillValveOn || status.fillValveLockSeconds > 0 ||
+          !status.upperLevelValid || !status.upperLevelConfirmed || status.upperLevelActive;
         document.getElementById('drain-close').disabled =
           !status.startupReady || status.drainValveOn || status.drainValveLockSeconds > 0;
         document.getElementById('drain-open').disabled =
@@ -1512,8 +1634,10 @@ String generateHTML() {
           ? '\u0412\u043a\u043b\u044e\u0447\u0435\u043d'
           : '\u0412\u044b\u043a\u043b\u044e\u0447\u0435\u043d';
         document.getElementById('heater-interlock').textContent = status.heaterAllowed
-          ? '\u0413\u043e\u0442\u043e\u0432\u043e: \u0443\u0440\u043e\u0432\u0435\u043d\u044c \u0435\u0441\u0442\u044c, \u043a\u0440\u0430\u043d\u044b \u0437\u0430\u043a\u0440\u044b\u0442\u044b'
-          : '\u0417\u0430\u043f\u0440\u0435\u0442: \u043d\u0443\u0436\u0435\u043d \u0443\u0440\u043e\u0432\u0435\u043d\u044c \u0432\u043e\u0434\u044b \u0438 \u0437\u0430\u043a\u0440\u044b\u0442\u044b\u0435 \u043a\u0440\u0430\u043d\u044b';
+          ? 'Готово: нижний уровень воды достаточен'
+          : status.levelSensorConflict
+            ? 'Запрет: ошибка датчиков уровня'
+            : 'Запрет: нижний уровень воды недостаточен';
         document.getElementById('heater-enable').disabled =
           !status.startupReady || !status.heaterAllowed;
         document.getElementById('heater-disable').disabled = !status.startupReady;
@@ -1650,6 +1774,14 @@ void handleValve() {
   uint8_t valveIndex = server.arg("valve") == "fill" ? 0 : 1;
   bool enabled = server.arg("state") == "1";
   if (!canChangeValve(valveIndex, enabled)) {
+    if (valveIndex == 0 && !enabled && upperSensorValid && upperLevelRawActive) {
+      server.send(409, "text/plain; charset=UTF-8", "Верхний уровень воды уже достигнут: залив запрещён");
+      return;
+    }
+    if (valveIndex == 0 && !enabled && (!upperSensorValid || !upperLevelConfirmed)) {
+      server.send(409, "text/plain; charset=UTF-8", "Нет достоверных данных верхнего датчика: залив запрещён");
+      return;
+    }
     uint32_t remainingSeconds = (valveLockRemainingMs(valveIndex) + 999) / 1000;
     String error = remainingSeconds > 0
       ? "Кран занят: повторите через " + String(remainingSeconds) + " с"
@@ -1746,7 +1878,7 @@ void setup() {
   mb.addIreg(INPUT_END_BASE, 0, DRIVE_COUNT * 2);
   mb.addIreg(INPUT_RELAY_BASE, 0, RELAY_CHANNEL_COUNT);
   mb.addIreg(INPUT_TEMPERATURE_X10, 0, INPUT_VALVE_LOCK_SECONDS - INPUT_TEMPERATURE_X10 + 1);
-  mb.addIreg(INPUT_DRIVE_BASE, 0, DRIVE_COUNT * 5);
+  mb.addIreg(INPUT_DRIVE_BASE, 0, INPUT_AUTO_FILL_NEXT_SECONDS - INPUT_DRIVE_BASE + 1);
   mb.onRequest(validateModbusRequest);
   mb.onRequestSuccess(onModbusRequestSuccess);
   modbusReady = true;
@@ -1794,24 +1926,25 @@ void loop() {
     Serial.println(ethernetIp);
     lastEthernetIp = ethernetIp;
   }
-  mb.task();
-  dnsServer.processNextRequest();
-
   for (uint8_t i = 0; i < DRIVE_COUNT; i++) {
     updateDriveSequence(i);
   }
   if (startupInProgress && !anyDriveBusy() &&
       valveLockRemainingMs(0) == 0 && valveLockRemainingMs(1) == 0) {
     startupInProgress = false;
+    lastAutoFillCheckMs = millis();
     Serial.println("Startup complete: commands enabled");
   }
 
   uint32_t nowMs = millis();
   updateDallasTemperature(nowMs);
   updateFloatSensor();
+  updateAutoFill(nowMs);
   if (heaterOn && !heaterInterlockOk()) {
     setHeater(false);
   }
+  mb.task();
+  dnsServer.processNextRequest();
   handleModbusCommand();
   applyModbusWritableRegisters();
   syncModbusRegistersFromState();

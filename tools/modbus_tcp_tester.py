@@ -21,6 +21,8 @@ REG_SERVICE_COMMAND = 15
 REG_COMMAND_RESULT = 16
 REG_PROTOCOL_VERSION = 17
 REG_COMMAND_DRIVE = 18
+REG_COOK_TEMPERATURE_X10 = 19
+REG_COOK_TIME_BASE = 20
 INPUT_UPTIME_HOURS = 0
 INPUT_END_BASE = 20
 INPUT_RELAY_BASE = 50
@@ -38,11 +40,22 @@ INPUT_DRIVE_BASE = 80
 INPUT_UPPER_LEVEL = 95
 INPUT_AUTO_FILL_STATE = 96
 INPUT_AUTO_FILL_NEXT_SECONDS = 97
+INPUT_ALARM_RESET_READY = 98
+INPUT_COOK_STATE_BASE = 99
+INPUT_COOK_REMAINING_BASE = 102
 REGS_PER_DRIVE = 5
 MODE_LOWER_BASE = 11
 MODE_RAISE_BASE = 14
 CMD_SAVE_SETTINGS = 4
 CMD_STARTUP_RAISE = 5
+CMD_RESET_ALARM = 6
+CMD_START_COOK = 7
+CMD_CANCEL_COOK = 8
+
+COOK_STATE_TEXT = {
+    0: "IDLE", 1: "WAIT TEMP", 2: "LOWERING", 3: "COOKING",
+    4: "RAISING", 5: "COMPLETE",
+}
 
 CMD_RESULT_TEXT = {
     0: "OK",
@@ -81,8 +94,8 @@ class App:
     def __init__(self, root: tk.Tk):
         self.root = root
         self.root.title("Dumplings 3-drive Modbus TCP")
-        self.root.geometry("1280x640")
-        self.root.minsize(1180, 560)
+        self.root.geometry("1360x780")
+        self.root.minsize(1250, 700)
 
         self.client = None
         self.connected = False
@@ -99,6 +112,10 @@ class App:
         self.shake_up_var = tk.StringVar(value="250")
         self.shake_down_var = tk.StringVar(value="250")
         self.shake_count_var = tk.StringVar(value="8")
+        self.cook_temperature_var = tk.StringVar(value="95.0")
+        self.cook_time_vars = [
+            tk.StringVar(value="300") for _ in range(DRIVE_COUNT)
+        ]
 
         self.timing_entries = {}
         self.drive_status_vars = [
@@ -109,6 +126,9 @@ class App:
         self.lower_buttons = []
         self.raise_buttons = []
         self.raise_plain_buttons = []
+        self.cook_start_buttons = []
+        self.cook_cancel_buttons = []
+        self.cook_time_buttons = []
         self.valve_buttons = {}
         self.command_buttons = []
 
@@ -189,6 +209,23 @@ class App:
         )
         timing_save_button.grid(row=2, column=1, pady=(8, 0), sticky="w")
         self.command_buttons.extend((timing_write_button, timing_save_button))
+        ttk.Label(timing, text="Cook °C:").grid(row=3, column=0, sticky="w")
+        cook_temperature_entry = ttk.Entry(
+            timing, textvariable=self.cook_temperature_var, width=10
+        )
+        cook_temperature_entry.grid(row=3, column=1, sticky="w")
+        self.timing_entries[str(self.cook_temperature_var)] = (
+            cook_temperature_entry
+        )
+        cook_temperature_button = ttk.Button(
+            timing,
+            text="Write cook temperature",
+            command=self.write_cook_temperature,
+        )
+        cook_temperature_button.grid(
+            row=3, column=2, columnspan=2, sticky="w"
+        )
+        self.command_buttons.append(cook_temperature_button)
 
         valves_frame = ttk.LabelFrame(frm, text="Valves", padding=8)
         valves_frame.grid(
@@ -289,6 +326,43 @@ class App:
             self.lower_buttons.append(lower_button)
             self.raise_buttons.append(raise_button)
             self.raise_plain_buttons.append(raise_plain_button)
+            ttk.Label(panel, text="Cook seconds:").grid(
+                row=2, column=0, sticky="w", pady=(8, 0)
+            )
+            cook_entry = ttk.Entry(
+                panel,
+                textvariable=self.cook_time_vars[drive_index],
+                width=8,
+            )
+            cook_entry.grid(row=2, column=1, sticky="w", pady=(8, 0))
+            self.timing_entries[str(self.cook_time_vars[drive_index])] = (
+                cook_entry
+            )
+            cook_time_button = ttk.Button(
+                panel,
+                text="Set time",
+                command=lambda idx=drive_index: self.write_cook_time(idx),
+            )
+            cook_time_button.grid(row=2, column=2, pady=(8, 0))
+            cook_start_button = ttk.Button(
+                panel,
+                text="Cook START",
+                command=lambda idx=drive_index: self.send_cook_command(
+                    idx, CMD_START_COOK
+                ),
+            )
+            cook_start_button.grid(row=3, column=0, pady=(8, 0))
+            cook_cancel_button = ttk.Button(
+                panel,
+                text="Cancel / raise",
+                command=lambda idx=drive_index: self.send_cook_command(
+                    idx, CMD_CANCEL_COOK
+                ),
+            )
+            cook_cancel_button.grid(row=3, column=1, columnspan=2, pady=(8, 0))
+            self.cook_time_buttons.append(cook_time_button)
+            self.cook_start_buttons.append(cook_start_button)
+            self.cook_cancel_buttons.append(cook_cancel_button)
 
         stat = ttk.LabelFrame(frm, text="Status", padding=8)
         stat.grid(row=3, column=0, columnspan=2, sticky="nsew", pady=(8, 0))
@@ -296,6 +370,10 @@ class App:
         ttk.Label(stat, textvariable=self.status_var).grid(
             row=0, column=0, sticky="w"
         )
+        self.reset_alarm_button = ttk.Button(
+            stat, text="Reset alarm", command=self.reset_alarm
+        )
+        self.reset_alarm_button.grid(row=0, column=1, padx=(8, 0))
         ttk.Label(
             stat, textvariable=self.values_var, justify="left", anchor="w"
         ).grid(row=1, column=0, sticky="w")
@@ -352,6 +430,7 @@ class App:
         self.values_var.set("-")
         self.valve_status_var.set("Fill=- Drain=-")
         self.heater_status_var.set("Heater=-")
+        self.reset_alarm_button.state(["disabled"])
         for button in self.valve_buttons.values():
             button.state(["disabled"])
         for button in self.command_buttons:
@@ -361,6 +440,9 @@ class App:
             self.lower_buttons[drive_index].state(["disabled"])
             self.raise_buttons[drive_index].state(["disabled"])
             self.raise_plain_buttons[drive_index].state(["disabled"])
+            self.cook_time_buttons[drive_index].state(["disabled"])
+            self.cook_start_buttons[drive_index].state(["disabled"])
+            self.cook_cancel_buttons[drive_index].state(["disabled"])
 
     def _slave(self):
         return int(self.slave_var.get())
@@ -407,6 +489,29 @@ class App:
         except Exception as exc:
             messagebox.showerror("Modbus", str(exc))
 
+    def send_cook_command(self, drive_index: int, command: int):
+        try:
+            self.write_reg(REG_COMMAND_DRIVE, drive_index + 1)
+            self.write_reg(REG_SERVICE_COMMAND, command)
+        except Exception as exc:
+            messagebox.showerror("Modbus", str(exc))
+
+    def write_cook_time(self, drive_index: int):
+        try:
+            self.write_reg(
+                REG_COOK_TIME_BASE + drive_index,
+                int(self.cook_time_vars[drive_index].get()),
+            )
+        except Exception as exc:
+            messagebox.showerror("Modbus", str(exc))
+
+    def write_cook_temperature(self):
+        try:
+            value = round(float(self.cook_temperature_var.get()) * 10)
+            self.write_reg(REG_COOK_TEMPERATURE_X10, value)
+        except Exception as exc:
+            messagebox.showerror("Modbus", str(exc))
+
     def write_timings(self):
         try:
             values = [
@@ -448,16 +553,27 @@ class App:
         except Exception as exc:
             messagebox.showerror("Modbus", str(exc))
 
+    def reset_alarm(self):
+        if not messagebox.askyesno(
+            "Reset alarm", "Is the fault fixed and are all baskets raised?"
+        ):
+            return
+        try:
+            self.write_reg(REG_SERVICE_COMMAND, CMD_RESET_ALARM)
+        except Exception as exc:
+            messagebox.showerror("Modbus", str(exc))
+
     def poll(self):
         if not self.connected or not self.client:
             return
 
-        holding = [0] * (REG_COMMAND_DRIVE + 1)
+        holding = [0] * (REG_COOK_TIME_BASE + DRIVE_COUNT)
         holding[0:2] = self.read_regs(0, 2)
-        holding[REG_LOWER_TIME_MS : REG_COMMAND_DRIVE + 1] = self.read_regs(
-            REG_LOWER_TIME_MS, REG_COMMAND_DRIVE - REG_LOWER_TIME_MS + 1
+        holding[REG_LOWER_TIME_MS :] = self.read_regs(
+            REG_LOWER_TIME_MS,
+            REG_COOK_TIME_BASE + DRIVE_COUNT - REG_LOWER_TIME_MS,
         )
-        inputs = [0] * (INPUT_AUTO_FILL_NEXT_SECONDS + 1)
+        inputs = [0] * (INPUT_COOK_REMAINING_BASE + DRIVE_COUNT)
         inputs[INPUT_UPTIME_HOURS] = self.read_input_regs(
             INPUT_UPTIME_HOURS, 1
         )[0]
@@ -470,7 +586,7 @@ class App:
             ),
             (
                 INPUT_DRIVE_BASE,
-                INPUT_AUTO_FILL_NEXT_SECONDS - INPUT_DRIVE_BASE + 1,
+                INPUT_COOK_REMAINING_BASE + DRIVE_COUNT - INPUT_DRIVE_BASE,
             ),
         ):
             inputs[address : address + count] = self.read_input_regs(
@@ -509,6 +625,8 @@ class App:
     def _update_from_registers(self, holding, inputs):
         global_status = inputs[INPUT_GLOBAL_STATUS]
         startup_ready = not bool(global_status & (1 << 3))
+        alarm_active = bool(global_status & (1 << 4))
+        controls_ready = startup_ready and not alarm_active
         command_result = holding[REG_COMMAND_RESULT]
         temperature_raw = inputs[INPUT_TEMPERATURE_X10]
         dallas_count = inputs[INPUT_DALLAS_COUNT]
@@ -530,7 +648,7 @@ class App:
         ):
             for requested_closed in (False, True):
                 allowed = (
-                    startup_ready
+                    controls_ready
                     and int(requested_closed) != current_closed
                     and (
                         (valve_index == 0 and requested_closed)
@@ -550,7 +668,11 @@ class App:
             f"Heater={HEATER_STATE_TEXT.get(heater_state, 'UNKNOWN')}"
         )
         for button in self.command_buttons:
-            button.state(["!disabled"] if startup_ready else ["disabled"])
+            button.state(["!disabled"] if controls_ready else ["disabled"])
+        can_reset = inputs[INPUT_ALARM_RESET_READY] == 1
+        self.reset_alarm_button.state(
+            ["!disabled"] if can_reset else ["disabled"]
+        )
         self._set_if_not_focused(
             self.lower_time_var, holding[REG_LOWER_TIME_MS]
         )
@@ -569,6 +691,10 @@ class App:
         self._set_if_not_focused(
             self.shake_count_var, holding[REG_SHAKE_COUNT]
         )
+        if not self._entry_focused(self.cook_temperature_var):
+            self.cook_temperature_var.set(
+                f"{holding[REG_COOK_TEMPERATURE_X10] / 10:.1f}"
+            )
 
         for drive_index in range(DRIVE_COUNT):
             base = INPUT_DRIVE_BASE + (drive_index * REGS_PER_DRIVE)
@@ -577,6 +703,12 @@ class App:
             direction = inputs[base + 2]
             remaining_ms = inputs[base + 3]
             position = inputs[base + 4]
+            cook_state = inputs[INPUT_COOK_STATE_BASE + drive_index]
+            cook_remaining = inputs[INPUT_COOK_REMAINING_BASE + drive_index]
+            self._set_if_not_focused(
+                self.cook_time_vars[drive_index],
+                holding[REG_COOK_TIME_BASE + drive_index],
+            )
             busy = bool(status & (1 << 0))
             top = bool(status & (1 << 2))
             bottom = bool(status & (1 << 3))
@@ -587,23 +719,41 @@ class App:
                 f"Dir: {DIRECTION_TEXT.get(direction, 'UNKNOWN')}\n"
                 f"Pos: {POSITION_TEXT.get(position, 'UNKNOWN')}\n"
                 f"Remaining: {remaining_ms} ms\n"
-                f"UpRelay={int(up_relay)} DownRelay={int(down_relay)}"
+                f"UpRelay={int(up_relay)} DownRelay={int(down_relay)}\n"
+                f"Cook={COOK_STATE_TEXT.get(cook_state, '?')} "
+                f"({cook_remaining}s)"
             )
-            mode_ready = startup_ready and holding[REG_STAT_MODE] == 1
+            mode_ready = controls_ready and holding[REG_STAT_MODE] == 1
             self.lower_buttons[drive_index].state(
                 ["disabled"]
-                if not mode_ready or busy or bottom
+                if not mode_ready or busy or bottom or 1 <= cook_state <= 4
                 else ["!disabled"]
             )
             self.raise_buttons[drive_index].state(
                 ["disabled"]
-                if not mode_ready or busy or top
+                if not mode_ready or busy or top or 1 <= cook_state <= 4
                 else ["!disabled"]
             )
             self.raise_plain_buttons[drive_index].state(
                 ["disabled"]
-                if not mode_ready or busy or top
+                if not mode_ready or busy or top or 1 <= cook_state <= 4
                 else ["!disabled"]
+            )
+            self.cook_start_buttons[drive_index].state(
+                ["!disabled"]
+                if controls_ready and heater_state == 1 and top and not busy
+                and cook_state in (0, 5)
+                else ["disabled"]
+            )
+            self.cook_cancel_buttons[drive_index].state(
+                ["!disabled"]
+                if controls_ready and cook_state in (1, 2, 3)
+                else ["disabled"]
+            )
+            self.cook_time_buttons[drive_index].state(
+                ["!disabled"]
+                if controls_ready and cook_state in (0, 5)
+                else ["disabled"]
             )
 
         temperature_text = (
@@ -611,11 +761,12 @@ class App:
             if temperature_raw == 0x8000
             else f"{self._to_i16(temperature_raw) / 10.0:.1f} C"
         )
-        error_text = (
-            "Upper level active while lower level is inactive"
-            if holding[REG_STAT_ERROR] == 1
-            else "None"
-        )
+        error_text = {
+            0: "None",
+            1: "Upper level active while lower level is inactive",
+            2: "Lower level fill timeout (5 min)",
+            3: "Upper level fill timeout (5 min after lower)",
+        }.get(holding[REG_STAT_ERROR], "Unknown")
         self.values_var.set(
             f"Mode={holding[REG_STAT_MODE]} "
             f"Error={holding[REG_STAT_ERROR]} ({error_text}) "
@@ -624,6 +775,7 @@ class App:
             f"GlobalStatus=0x{global_status:04X} "
             f"AnyBusy={int(bool(global_status & 1))} "
             f"StartupReady={int(startup_ready)}\n"
+            f"AlarmActive={int(alarm_active)}\n"
             f"HeaterInterlockOK={int(bool(global_status & (1 << 1)))} "
             f"HeaterBlocked={int(bool(global_status & (1 << 2)))}\n"
             f"WaterLevelOK={inputs[INPUT_FLOAT_SENSOR]} "

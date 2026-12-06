@@ -20,8 +20,9 @@ static const uint8_t UPPER_LEVEL_SENSOR_BIT = 6;
 static const bool FLOAT_SENSOR_ACTIVE_LOW = true;
 static const bool UPPER_LEVEL_ACTIVE_LOW = false;
 static const uint32_t UPPER_LEVEL_DEBOUNCE_MS = 3000;
+static const uint32_t ALARM_RESET_STABLE_MS = 3000;
 static const uint32_t AUTO_FILL_INTERVAL_MS = 20UL * 60UL * 1000UL;
-static const uint32_t MAX_FILL_OPEN_MS = 60UL * 1000UL;
+static const uint32_t MAX_FILL_STAGE_MS = 5UL * 60UL * 1000UL;
 static const uint8_t DALLAS_PIN = 32;
 static const uint32_t TEMPERATURE_READ_INTERVAL_MS = 1000;
 static const uint8_t DRIVE_COUNT = 3;
@@ -29,7 +30,7 @@ static const uint8_t RELAY_CHANNEL_COUNT = 16;
 static const uint16_t RELAY_DEADTIME_MS = 120;
 static const uint8_t FILL_VALVE_CHANNEL = 9;
 static const uint8_t DRAIN_VALVE_CHANNEL = 10;
-static const uint32_t VALVE_LOCK_MS = 10000;
+static const uint32_t VALVE_LOCK_MS = 4000;
 static const uint8_t HEATER_PHASE_A_CHANNEL = 11;
 static const uint8_t HEATER_PHASE_B_CHANNEL = 12;
 static const uint8_t HEATER_PHASE_C_CHANNEL = 13;
@@ -97,7 +98,9 @@ enum ModbusReg : uint16_t {
   REG_SERVICE_COMMAND = 15,
   REG_COMMAND_RESULT = 16,
   REG_PROTOCOL_VERSION = 17,
-  REG_COMMAND_DRIVE = 18
+  REG_COMMAND_DRIVE = 18,
+  REG_COOK_TEMPERATURE_X10 = 19,
+  REG_COOK_TIME_BASE = 20
 };
 
 enum ModbusInputReg : uint16_t {
@@ -117,13 +120,19 @@ enum ModbusInputReg : uint16_t {
   INPUT_DRIVE_BASE = 80,
   INPUT_UPPER_LEVEL = 95,
   INPUT_AUTO_FILL_STATE = 96,
-  INPUT_AUTO_FILL_NEXT_SECONDS = 97
+  INPUT_AUTO_FILL_NEXT_SECONDS = 97,
+  INPUT_ALARM_RESET_READY = 98,
+  INPUT_COOK_STATE_BASE = 99,
+  INPUT_COOK_REMAINING_BASE = 102
 };
 
 enum ModbusCommand : uint16_t {
   CMD_NONE = 0,
   CMD_SAVE_SETTINGS = 4,
-  CMD_STARTUP_RAISE = 5
+  CMD_STARTUP_RAISE = 5,
+  CMD_RESET_ALARM = 6,
+  CMD_START_COOK = 7,
+  CMD_CANCEL_COOK = 8
 };
 
 enum ModbusCommandResult : uint16_t {
@@ -131,6 +140,13 @@ enum ModbusCommandResult : uint16_t {
   CMD_RES_UNKNOWN_CMD = 1,
   CMD_RES_BUSY = 2,
   CMD_RES_INVALID_ARG = 3
+};
+
+enum AlarmCode : uint8_t {
+  ALARM_NONE = 0,
+  ALARM_LEVEL_CONFLICT = 1,
+  ALARM_LOWER_TIMEOUT = 2,
+  ALARM_UPPER_TIMEOUT = 3
 };
 
 enum LiftDirection : uint8_t {
@@ -170,6 +186,22 @@ struct DriveState {
   uint8_t completedShakeCycles;
 };
 
+enum CookState : uint8_t {
+  COOK_IDLE = 0,
+  COOK_WAIT_TEMPERATURE = 1,
+  COOK_LOWERING = 2,
+  COOK_RUNNING = 3,
+  COOK_RAISING = 4,
+  COOK_COMPLETE = 5
+};
+
+struct CookCycle {
+  CookState state;
+  uint16_t setSeconds;
+  uint32_t remainingMs;
+  uint32_t lastTickMs;
+};
+
 DriveConfig driveConfigs[DRIVE_COUNT] = {
   {1, 2},
   {3, 4},
@@ -177,6 +209,12 @@ DriveConfig driveConfigs[DRIVE_COUNT] = {
 };
 
 DriveState drives[DRIVE_COUNT];
+CookCycle cookCycles[DRIVE_COUNT] = {
+  {COOK_IDLE, 300, 0, 0},
+  {COOK_IDLE, 300, 0, 0},
+  {COOK_IDLE, 300, 0, 0}
+};
+uint16_t cookTemperatureX10 = 950;
 bool relayOn[RELAY_CHANNEL_COUNT] = {false};
 bool floatSensorActive = false;
 bool upperLevelActive = false;
@@ -192,7 +230,10 @@ uint32_t valveChangedAtMs[2] = {0, 0};
 bool valveMotionStarted[2] = {false, false};
 bool startupInProgress = true;
 bool autoFillActive = false;
-bool autoFillTimeoutFault = false;
+AlarmCode alarmCode = ALARM_NONE;
+uint32_t alarmCauseClearedAtMs = 0;
+bool lowerLevelReachedDuringFill = false;
+uint32_t lowerLevelReachedAtMs = 0;
 uint32_t lastAutoFillCheckMs = 0;
 bool modbusReady = false;
 bool heaterOn = false;
@@ -208,6 +249,9 @@ void syncValveModbusRegisters();
 void syncHeaterModbusRegisters();
 bool heaterInterlockOk();
 void enforceHeaterInterlock();
+void enterAlarm(AlarmCode code);
+bool canResetAlarm();
+void resetAlarm();
 
 bool parseIPv4(const String& text, IPAddress& address) {
   String value = text;
@@ -335,7 +379,23 @@ void loadTimingSettings() {
   uint32_t savedShakeUpTimeMs = preferences.getUInt("shakeUp", shakeUpTimeMs);
   uint32_t savedShakeDownTimeMs = preferences.getUInt("shakeDown", shakeDownTimeMs);
   uint16_t savedShakeCount = preferences.getUShort("shakeCnt", shakeCount);
+  uint16_t savedCookTemperature = preferences.getUShort("cookTemp", cookTemperatureX10);
+  uint16_t savedCookTimes[DRIVE_COUNT];
+  for (uint8_t driveIndex = 0; driveIndex < DRIVE_COUNT; driveIndex++) {
+    char key[12];
+    snprintf(key, sizeof(key), "cookTime%u", driveIndex);
+    savedCookTimes[driveIndex] = preferences.getUShort(key, cookCycles[driveIndex].setSeconds);
+  }
   preferences.end();
+
+  if (savedCookTemperature >= 300 && savedCookTemperature <= 1000) {
+    cookTemperatureX10 = savedCookTemperature;
+  }
+  for (uint8_t driveIndex = 0; driveIndex < DRIVE_COUNT; driveIndex++) {
+    if (savedCookTimes[driveIndex] >= 1 && savedCookTimes[driveIndex] <= 5999) {
+      cookCycles[driveIndex].setSeconds = savedCookTimes[driveIndex];
+    }
+  }
 
   if (!validTimingSettings(
         savedLowerTimeMs,
@@ -364,6 +424,12 @@ void saveTimingSettings() {
   preferences.putUInt("shakeUp", shakeUpTimeMs);
   preferences.putUInt("shakeDown", shakeDownTimeMs);
   preferences.putUShort("shakeCnt", shakeCount);
+  preferences.putUShort("cookTemp", cookTemperatureX10);
+  for (uint8_t driveIndex = 0; driveIndex < DRIVE_COUNT; driveIndex++) {
+    char key[12];
+    snprintf(key, sizeof(key), "cookTime%u", driveIndex);
+    preferences.putUShort(key, cookCycles[driveIndex].setSeconds);
+  }
   preferences.end();
 }
 
@@ -504,8 +570,12 @@ void setFillValve(bool enabled) {
     valveChangedAtMs[0] = millis();
     valveMotionStarted[0] = true;
     if (enabled) {
+      lowerLevelReachedDuringFill = false;
       autoFillActive = false;
       lastAutoFillCheckMs = valveChangedAtMs[0];
+    } else {
+      lowerLevelReachedDuringFill = floatSensorActive;
+      lowerLevelReachedAtMs = valveChangedAtMs[0];
     }
   }
   syncValveModbusRegisters();
@@ -578,8 +648,29 @@ bool levelSensorConflict() {
   return upperSensorValid && upperLevelRawActive && !floatSensorActive;
 }
 
+bool alarmCauseCleared() {
+  if (!upperSensorValid || levelSensorConflict()) {
+    return false;
+  }
+  if (alarmCode == ALARM_LOWER_TIMEOUT) {
+    return floatSensorActive;
+  }
+  if (alarmCode == ALARM_UPPER_TIMEOUT) {
+    return floatSensorActive && upperLevelRawActive;
+  }
+  return alarmCode == ALARM_LEVEL_CONFLICT;
+}
+
+void updateAlarmResetReadiness(uint32_t nowMs) {
+  if (!alarmCauseCleared()) {
+    alarmCauseClearedAtMs = 0;
+  } else if (alarmCauseClearedAtMs == 0) {
+    alarmCauseClearedAtMs = nowMs;
+  }
+}
+
 bool heaterInterlockOk() {
-  return floatSensorActive && !levelSensorConflict();
+  return alarmCode == ALARM_NONE && floatSensorActive && !levelSensorConflict();
 }
 
 uint32_t autoFillNextCheckSeconds(uint32_t nowMs) {
@@ -589,19 +680,35 @@ uint32_t autoFillNextCheckSeconds(uint32_t nowMs) {
 }
 
 void updateAutoFill(uint32_t nowMs) {
+  if (alarmCode != ALARM_NONE) {
+    return;
+  }
   if (!fillValveOn) {
     if (!upperSensorValid || (upperLevelConfirmed && upperLevelActive)) {
       setFillValve(true);
       return;
     }
-    if (nowMs - valveChangedAtMs[0] >= MAX_FILL_OPEN_MS) {
-      setFillValve(true);
-      autoFillTimeoutFault = true;
-      Serial.println("Fill timeout: valve closed, automatic refill disabled");
+    AlarmCode timedOutStage = ALARM_NONE;
+    if (!lowerLevelReachedDuringFill) {
+      if (nowMs - valveChangedAtMs[0] >= MAX_FILL_STAGE_MS) {
+        timedOutStage = ALARM_LOWER_TIMEOUT;
+      } else if (floatSensorActive) {
+        lowerLevelReachedDuringFill = true;
+        lowerLevelReachedAtMs = nowMs;
+      }
+    }
+    if (lowerLevelReachedDuringFill &&
+        nowMs - lowerLevelReachedAtMs >= MAX_FILL_STAGE_MS) {
+      timedOutStage = ALARM_UPPER_TIMEOUT;
+    }
+    if (timedOutStage != ALARM_NONE) {
+      enterAlarm(timedOutStage);
+      Serial.println(timedOutStage == ALARM_LOWER_TIMEOUT ?
+        "Fill timeout: lower level not reached" : "Fill timeout: upper level not reached");
       return;
     }
   }
-  if (startupInProgress || autoFillTimeoutFault || !upperSensorValid ||
+  if (startupInProgress || !upperSensorValid ||
       !upperLevelConfirmed || !fillValveOn || !drainValveOn ||
       autoFillNextCheckSeconds(nowMs) != 0) {
     return;
@@ -768,6 +875,154 @@ void startStartupRaiseSequence(uint8_t driveIndex) {
   startDriveStep(driveIndex, SEQUENCE_RAISE_FINAL, LIFT_UP, raiseFullTimeMs);
 }
 
+bool cookCycleActive(uint8_t driveIndex) {
+  CookState state = cookCycles[driveIndex].state;
+  return state >= COOK_WAIT_TEMPERATURE && state <= COOK_RAISING;
+}
+
+bool anyCookCycleActive() {
+  for (uint8_t driveIndex = 0; driveIndex < DRIVE_COUNT; driveIndex++) {
+    if (cookCycleActive(driveIndex)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool cookTemperatureReady() {
+  return !isnan(waterTemperatureC) && waterTemperatureC * 10.0f >= cookTemperatureX10;
+}
+
+bool canStartCook(uint8_t driveIndex) {
+  return validDriveIndex(driveIndex) && !startupInProgress && alarmCode == ALARM_NONE &&
+         heaterOn && heaterInterlockOk() && drainValveOn &&
+         cookCycles[driveIndex].setSeconds > 0 &&
+         shakeCount > 0 && shakeUpTimeMs > 0 && shakeDownTimeMs > 0 &&
+         !cookCycleActive(driveIndex) && !driveBusy(driveIndex) &&
+         drives[driveIndex].position == POSITION_TOP;
+}
+
+void startCook(uint8_t driveIndex) {
+  CookCycle& cycle = cookCycles[driveIndex];
+  cycle.remainingMs = static_cast<uint32_t>(cycle.setSeconds) * 1000UL;
+  cycle.lastTickMs = 0;
+  cycle.state = COOK_WAIT_TEMPERATURE;
+}
+
+void cancelCook(uint8_t driveIndex) {
+  CookCycle& cycle = cookCycles[driveIndex];
+  if (cycle.state == COOK_WAIT_TEMPERATURE) {
+    cycle.state = COOK_IDLE;
+  } else if (cycle.state == COOK_LOWERING || cycle.state == COOK_RUNNING) {
+    drives[driveIndex].position = POSITION_UNKNOWN;
+    resetDriveDoneState(driveIndex);
+    startDriveStep(driveIndex, SEQUENCE_RAISE_INITIAL, LIFT_UP, raiseBeforeShakeTimeMs);
+    cycle.state = COOK_RAISING;
+  }
+  cycle.remainingMs = 0;
+  cycle.lastTickMs = 0;
+}
+
+void updateCookCycle(uint8_t driveIndex, uint32_t nowMs) {
+  CookCycle& cycle = cookCycles[driveIndex];
+  if (cycle.state == COOK_WAIT_TEMPERATURE) {
+    if (!heaterOn || !heaterInterlockOk() || !drainValveOn) {
+      cancelCook(driveIndex);
+    } else if (cookTemperatureReady()) {
+      startLowerSequence(driveIndex);
+      cycle.state = COOK_LOWERING;
+    }
+  } else if (cycle.state == COOK_LOWERING) {
+    if (!heaterOn || !heaterInterlockOk() || !drainValveOn) {
+      cancelCook(driveIndex);
+    } else if (!driveBusy(driveIndex)) {
+      cycle.state = COOK_RUNNING;
+      cycle.lastTickMs = nowMs;
+    }
+  } else if (cycle.state == COOK_RUNNING) {
+    if (!heaterOn || !heaterInterlockOk() || !drainValveOn) {
+      cancelCook(driveIndex);
+    } else {
+      uint32_t elapsedMs = nowMs - cycle.lastTickMs;
+      cycle.lastTickMs = nowMs;
+      if (cookTemperatureReady()) {
+        cycle.remainingMs = elapsedMs >= cycle.remainingMs ? 0 : cycle.remainingMs - elapsedMs;
+      }
+      if (cycle.remainingMs == 0) {
+        startRaiseSequence(driveIndex);
+        cycle.state = COOK_RAISING;
+      }
+    }
+  } else if (cycle.state == COOK_RAISING && !driveBusy(driveIndex)) {
+    cycle.state = COOK_COMPLETE;
+  }
+}
+
+void enterAlarm(AlarmCode code) {
+  if (code == ALARM_NONE || alarmCode != ALARM_NONE) {
+    return;
+  }
+  alarmCode = code;
+  alarmCauseClearedAtMs = 0;
+  for (uint8_t driveIndex = 0; driveIndex < DRIVE_COUNT; driveIndex++) {
+    cookCycles[driveIndex].state = COOK_IDLE;
+    cookCycles[driveIndex].lastTickMs = 0;
+  }
+  setHeater(false);
+  setFillValve(true);
+  setDrainValve(false);
+  for (uint8_t driveIndex = 0; driveIndex < DRIVE_COUNT; driveIndex++) {
+    DriveState& drive = drives[driveIndex];
+    if ((!driveBusy(driveIndex) && drive.position == POSITION_TOP) ||
+        (drive.sequence == SEQUENCE_RAISE_FINAL && drive.direction == LIFT_UP)) {
+      continue;
+    }
+    drive.position = POSITION_UNKNOWN;
+    resetDriveDoneState(driveIndex);
+    startDriveStep(driveIndex, SEQUENCE_RAISE_FINAL, LIFT_UP, raiseFullTimeMs);
+  }
+  Serial.print("Alarm: ");
+  Serial.println(static_cast<uint8_t>(code));
+  if (modbusReady) {
+    syncModbusRegistersFromState();
+  }
+}
+
+bool canResetAlarm() {
+  if (alarmCode == ALARM_NONE || startupInProgress || anyDriveBusy() ||
+      valveLockRemainingMs(1) != 0 || !alarmCauseCleared() ||
+      alarmCauseClearedAtMs == 0 ||
+      millis() - alarmCauseClearedAtMs < ALARM_RESET_STABLE_MS) {
+    return false;
+  }
+  for (uint8_t driveIndex = 0; driveIndex < DRIVE_COUNT; driveIndex++) {
+    if (drives[driveIndex].position != POSITION_TOP) {
+      return false;
+    }
+  }
+  return true;
+}
+
+void resetAlarm() {
+  if (!canResetAlarm()) {
+    return;
+  }
+  startupInProgress = true;
+  for (uint8_t driveIndex = 0; driveIndex < DRIVE_COUNT; driveIndex++) {
+    cookCycles[driveIndex].state = COOK_IDLE;
+  }
+  setHeater(false);
+  setFillValve(true);
+  setDrainValve(true);
+  alarmCode = ALARM_NONE;
+  alarmCauseClearedAtMs = 0;
+  lastAutoFillCheckMs = millis();
+  Serial.println("Alarm cleared: startup valve closing in progress");
+  if (modbusReady) {
+    syncModbusRegistersFromState();
+  }
+}
+
 void updateDriveSequence(uint8_t driveIndex) {
   if (!validDriveIndex(driveIndex)) {
     return;
@@ -912,6 +1167,9 @@ void syncModbusRegistersFromState() {
   if (startupInProgress) {
     globalStatus |= (1U << 3);
   }
+  if (alarmCode != ALARM_NONE) {
+    globalStatus |= (1U << 4);
+  }
   uint16_t mode = 1;
   for (uint8_t driveIndex = 0; driveIndex < DRIVE_COUNT; driveIndex++) {
     LiftSequence sequence = drives[driveIndex].sequence;
@@ -927,8 +1185,8 @@ void syncModbusRegistersFromState() {
       mode = 19;
     }
   }
-  mb.Hreg(REG_STAT_MODE, mode);
-  mb.Hreg(REG_STAT_ERROR, levelSensorConflict() ? 1 : 0);
+  mb.Hreg(REG_STAT_MODE, alarmCode != ALARM_NONE ? 99 : mode);
+  mb.Hreg(REG_STAT_ERROR, static_cast<uint16_t>(alarmCode));
   mb.Hreg(REG_LOWER_TIME_MS, clampU16(lowerTimeMs));
   mb.Hreg(REG_RAISE_FULL_TIME_MS, clampU16(raiseFullTimeMs));
   mb.Hreg(REG_RAISE_BEFORE_SHAKE_MS, clampU16(raiseBeforeShakeTimeMs));
@@ -941,7 +1199,14 @@ void syncModbusRegistersFromState() {
     temperatureReg = floatToI16Reg(waterTemperatureC, 10.0f);
   }
   mb.Hreg(REG_HEATER_CONTROL, heaterOn ? 1 : 0);
-  mb.Hreg(REG_PROTOCOL_VERSION, 3);
+  mb.Hreg(REG_PROTOCOL_VERSION, 5);
+  mb.Hreg(REG_COOK_TEMPERATURE_X10, cookTemperatureX10);
+  for (uint8_t driveIndex = 0; driveIndex < DRIVE_COUNT; driveIndex++) {
+    mb.Hreg(REG_COOK_TIME_BASE + driveIndex, cookCycles[driveIndex].setSeconds);
+    mb.Ireg(INPUT_COOK_STATE_BASE + driveIndex, cookCycles[driveIndex].state);
+    mb.Ireg(INPUT_COOK_REMAINING_BASE + driveIndex,
+            clampU16((cookCycles[driveIndex].remainingMs + 999) / 1000));
+  }
 
   uint64_t uptimeHours = static_cast<uint64_t>(esp_timer_get_time()) / 3600000000ULL;
   mb.Ireg(INPUT_UPTIME_HOURS, uptimeHours > 65535 ? 65535 : static_cast<uint16_t>(uptimeHours));
@@ -974,11 +1239,15 @@ void syncModbusRegistersFromState() {
     mb.Ireg(base + 4, static_cast<uint16_t>(drives[driveIndex].position));
   }
   mb.Ireg(INPUT_UPPER_LEVEL, upperSensorValid ? (upperLevelRawActive ? 1 : 0) : 2);
-  mb.Ireg(INPUT_AUTO_FILL_STATE, autoFillTimeoutFault ? 2 : (autoFillActive ? 1 : 0));
+  mb.Ireg(INPUT_AUTO_FILL_STATE, alarmCode != ALARM_NONE ? 2 : (autoFillActive ? 1 : 0));
   mb.Ireg(INPUT_AUTO_FILL_NEXT_SECONDS, clampU16(autoFillNextCheckSeconds(millis())));
+  mb.Ireg(INPUT_ALARM_RESET_READY, canResetAlarm() ? 1 : 0);
 }
 
 void applyModbusWritableRegisters() {
+  if (alarmCode != ALARM_NONE) {
+    return;
+  }
   bool requestedHeaterOn = mb.Hreg(REG_HEATER_CONTROL) != 0;
   if (requestedHeaterOn && !heaterInterlockOk()) {
     mb.Hreg(REG_COMMAND_RESULT, CMD_RES_INVALID_ARG);
@@ -1005,7 +1274,7 @@ void applyModbusWritableRegisters() {
     return;
   }
 
-  if (anyDriveBusy()) {
+  if (anyDriveBusy() || anyCookCycleActive()) {
     mb.Hreg(REG_COMMAND_RESULT, CMD_RES_BUSY);
     return;
   }
@@ -1059,7 +1328,15 @@ void handleModbusCommand() {
   uint16_t result = CMD_RES_OK;
   uint16_t driveArg = mb.Hreg(REG_COMMAND_DRIVE);
 
-  if (cmd == CMD_SAVE_SETTINGS) {
+  if (alarmCode != ALARM_NONE && cmd != CMD_RESET_ALARM) {
+    result = CMD_RES_BUSY;
+  } else if (cmd == CMD_RESET_ALARM) {
+    if (canResetAlarm()) {
+      resetAlarm();
+    } else {
+      result = CMD_RES_INVALID_ARG;
+    }
+  } else if (cmd == CMD_SAVE_SETTINGS) {
     if (anyDriveBusy()) {
       result = CMD_RES_BUSY;
     } else {
@@ -1071,6 +1348,21 @@ void handleModbusCommand() {
     } else {
       result = CMD_RES_INVALID_ARG;
     }
+  } else if (cmd == CMD_START_COOK || cmd == CMD_CANCEL_COOK) {
+    if (driveArg < 1 || driveArg > DRIVE_COUNT) {
+      result = CMD_RES_INVALID_ARG;
+    } else {
+      uint8_t driveIndex = static_cast<uint8_t>(driveArg - 1);
+      if (cmd == CMD_START_COOK && canStartCook(driveIndex)) {
+        startCook(driveIndex);
+      } else if (cmd == CMD_CANCEL_COOK &&
+                 cookCycles[driveIndex].state >= COOK_WAIT_TEMPERATURE &&
+                 cookCycles[driveIndex].state <= COOK_RUNNING) {
+        cancelCook(driveIndex);
+      } else {
+        result = CMD_RES_INVALID_ARG;
+      }
+    }
   } else {
     result = CMD_RES_UNKNOWN_CMD;
   }
@@ -1081,7 +1373,8 @@ void handleModbusCommand() {
 
 bool readableHoldingRange(uint16_t address, uint16_t count) {
   return count > 0 && ((address <= REG_STAT_ERROR && address + count <= REG_STAT_ERROR + 1) ||
-                       (address >= REG_LOWER_TIME_MS && address + count <= REG_COMMAND_DRIVE + 1));
+                        (address >= REG_LOWER_TIME_MS &&
+                         static_cast<uint32_t>(address) + count <= REG_COOK_TIME_BASE + DRIVE_COUNT));
 }
 
 bool readableInputRange(uint16_t address, uint16_t count) {
@@ -1093,7 +1386,7 @@ bool readableInputRange(uint16_t address, uint16_t count) {
          (address >= INPUT_END_BASE && end <= INPUT_END_BASE + DRIVE_COUNT * 2) ||
          (address >= INPUT_RELAY_BASE && end <= INPUT_RELAY_BASE + RELAY_CHANNEL_COUNT) ||
          (address >= INPUT_TEMPERATURE_X10 && end <= INPUT_VALVE_LOCK_SECONDS + 1) ||
-         (address >= INPUT_DRIVE_BASE && end <= INPUT_AUTO_FILL_NEXT_SECONDS + 1);
+          (address >= INPUT_DRIVE_BASE && end <= INPUT_COOK_REMAINING_BASE + DRIVE_COUNT);
 }
 
 Modbus::ResultCode validateModbusRequest(Modbus::FunctionCode function, const Modbus::RequestData data) {
@@ -1117,6 +1410,15 @@ Modbus::ResultCode validateModbusRequest(Modbus::FunctionCode function, const Mo
     return Modbus::EX_SLAVE_DEVICE_BUSY;
   }
   uint16_t value = data.regCount;
+  if (alarmCode != ALARM_NONE) {
+    if (address != REG_SERVICE_COMMAND || value != CMD_RESET_ALARM) {
+      return Modbus::EX_SLAVE_DEVICE_BUSY;
+    }
+    return canResetAlarm() ? Modbus::EX_SUCCESS : Modbus::EX_ILLEGAL_VALUE;
+  }
+  if (address == REG_SERVICE_COMMAND && value == CMD_RESET_ALARM) {
+    return Modbus::EX_ILLEGAL_VALUE;
+  }
   if (address >= 2 && address <= 6) {
     return Modbus::EX_ILLEGAL_VALUE;
   }
@@ -1125,7 +1427,8 @@ Modbus::ResultCode validateModbusRequest(Modbus::FunctionCode function, const Mo
       return Modbus::EX_ILLEGAL_VALUE;
     }
     uint8_t driveIndex = (value - 11) % DRIVE_COUNT;
-    bool canMove = value <= 13 ? canLower(driveIndex) : canRaise(driveIndex);
+    bool canMove = !cookCycleActive(driveIndex) &&
+                   (value <= 13 ? canLower(driveIndex) : canRaise(driveIndex));
     return canMove ? Modbus::EX_SUCCESS : Modbus::EX_ILLEGAL_VALUE;
   }
   if (address == REG_STAT_ERROR || address == REG_COMMAND_RESULT || address == REG_PROTOCOL_VERSION) {
@@ -1138,7 +1441,8 @@ Modbus::ResultCode validateModbusRequest(Modbus::FunctionCode function, const Mo
     uint32_t shakeUp = address == REG_SHAKE_UP_TIME_MS ? value : shakeUpTimeMs;
     uint32_t shakeDown = address == REG_SHAKE_DOWN_TIME_MS ? value : shakeDownTimeMs;
     uint16_t shakes = address == REG_SHAKE_COUNT ? value : shakeCount;
-    return !anyDriveBusy() && validTimingSettings(lower, raiseFull, raiseBefore, shakeUp, shakeDown, shakes)
+    return !anyDriveBusy() && !anyCookCycleActive() &&
+           validTimingSettings(lower, raiseFull, raiseBefore, shakeUp, shakeDown, shakes)
              ? Modbus::EX_SUCCESS : Modbus::EX_ILLEGAL_VALUE;
   }
   if (address == REG_VALVE_CONTROL) {
@@ -1159,11 +1463,30 @@ Modbus::ResultCode validateModbusRequest(Modbus::FunctionCode function, const Mo
   if (address == REG_SERVICE_COMMAND) {
     bool valid = value == CMD_SAVE_SETTINGS || (value == CMD_STARTUP_RAISE &&
       mb.Hreg(REG_COMMAND_DRIVE) >= 1 && mb.Hreg(REG_COMMAND_DRIVE) <= DRIVE_COUNT &&
-      canRaise(mb.Hreg(REG_COMMAND_DRIVE) - 1));
-    return valid && !anyDriveBusy() ? Modbus::EX_SUCCESS : Modbus::EX_ILLEGAL_VALUE;
+      !cookCycleActive(mb.Hreg(REG_COMMAND_DRIVE) - 1) && canRaise(mb.Hreg(REG_COMMAND_DRIVE) - 1));
+    if (value == CMD_START_COOK || value == CMD_CANCEL_COOK) {
+      uint16_t driveArg = mb.Hreg(REG_COMMAND_DRIVE);
+      if (driveArg < 1 || driveArg > DRIVE_COUNT) {
+        return Modbus::EX_ILLEGAL_VALUE;
+      }
+      uint8_t driveIndex = driveArg - 1;
+      bool canCancel = cookCycles[driveIndex].state >= COOK_WAIT_TEMPERATURE &&
+                       cookCycles[driveIndex].state <= COOK_RUNNING;
+      return (value == CMD_START_COOK ? canStartCook(driveIndex) : canCancel)
+               ? Modbus::EX_SUCCESS : Modbus::EX_ILLEGAL_VALUE;
+    }
+    return valid && (value != CMD_STARTUP_RAISE || !anyDriveBusy())
+             ? Modbus::EX_SUCCESS : Modbus::EX_ILLEGAL_VALUE;
   }
   if (address == REG_COMMAND_DRIVE) {
     return value >= 1 && value <= DRIVE_COUNT ? Modbus::EX_SUCCESS : Modbus::EX_ILLEGAL_VALUE;
+  }
+  if (address == REG_COOK_TEMPERATURE_X10) {
+    return value >= 300 && value <= 1000 ? Modbus::EX_SUCCESS : Modbus::EX_ILLEGAL_VALUE;
+  }
+  if (address >= REG_COOK_TIME_BASE && address < REG_COOK_TIME_BASE + DRIVE_COUNT) {
+    return value >= 1 && value <= 5999 && !cookCycleActive(address - REG_COOK_TIME_BASE)
+             ? Modbus::EX_SUCCESS : Modbus::EX_ILLEGAL_VALUE;
   }
   return Modbus::EX_ILLEGAL_ADDRESS;
 }
@@ -1187,6 +1510,11 @@ Modbus::ResultCode onModbusRequestSuccess(Modbus::FunctionCode function, const M
     } else {
       startRaiseSequence(driveIndex);
     }
+  } else if (function == Modbus::FC_WRITE_REG && data.reg.address == REG_COOK_TEMPERATURE_X10) {
+    cookTemperatureX10 = data.regCount;
+  } else if (function == Modbus::FC_WRITE_REG && data.reg.address >= REG_COOK_TIME_BASE &&
+             data.reg.address < REG_COOK_TIME_BASE + DRIVE_COUNT) {
+    cookCycles[data.reg.address - REG_COOK_TIME_BASE].setSeconds = data.regCount;
   }
   return Modbus::EX_SUCCESS;
 }
@@ -1218,6 +1546,12 @@ String driveJson(uint8_t driveIndex) {
   json += "\"busy\":" + String(driveBusy(driveIndex) ? "true" : "false") + ",";
   json += "\"canLower\":" + String(canLower(driveIndex) ? "true" : "false") + ",";
   json += "\"canRaise\":" + String(canRaise(driveIndex) ? "true" : "false");
+  json += ",\"cookState\":" + String(cookCycles[driveIndex].state);
+  json += ",\"cookTimeSeconds\":" + String(cookCycles[driveIndex].setSeconds);
+  json += ",\"cookRemainingSeconds\":" + String((cookCycles[driveIndex].remainingMs + 999) / 1000);
+  json += ",\"canStartCook\":" + String(canStartCook(driveIndex) ? "true" : "false");
+  json += ",\"canCancelCook\":" + String(cookCycles[driveIndex].state >= COOK_WAIT_TEMPERATURE &&
+                                              cookCycles[driveIndex].state <= COOK_RUNNING ? "true" : "false");
   json += "}";
   return json;
 }
@@ -1234,8 +1568,12 @@ String statusJson() {
   json += "\"upperLevelValid\":" + String(upperSensorValid ? "true" : "false") + ",";
   json += "\"upperLevelConfirmed\":" + String(upperLevelConfirmed ? "true" : "false") + ",";
   json += "\"levelSensorConflict\":" + String(levelSensorConflict() ? "true" : "false") + ",";
+  json += "\"alarmActive\":" + String(alarmCode != ALARM_NONE ? "true" : "false") + ",";
+  json += "\"alarmCode\":" + String(static_cast<uint8_t>(alarmCode)) + ",";
+  json += "\"alarmResetAllowed\":" + String(canResetAlarm() ? "true" : "false") + ",";
   json += "\"autoFillActive\":" + String(autoFillActive ? "true" : "false") + ",";
-  json += "\"autoFillTimeoutFault\":" + String(autoFillTimeoutFault ? "true" : "false") + ",";
+  json += "\"autoFillTimeoutFault\":" + String(alarmCode >= ALARM_LOWER_TIMEOUT ? "true" : "false") + ",";
+  json += "\"fillTimeoutFault\":" + String(alarmCode >= ALARM_LOWER_TIMEOUT ? static_cast<uint8_t>(alarmCode) : 0) + ",";
   json += "\"autoFillNextCheckSeconds\":" + String(autoFillNextCheckSeconds(millis())) + ",";
   json += "\"heaterAllowed\":" + String(heaterInterlockOk() ? "true" : "false") + ",";
   json += "\"inputRaw\":" + String(inputExpanderRaw) + ",";
@@ -1248,6 +1586,8 @@ String statusJson() {
   json += "\"fillValveLockSeconds\":" + String((valveLockRemainingMs(0) + 999) / 1000) + ",";
   json += "\"drainValveLockSeconds\":" + String((valveLockRemainingMs(1) + 999) / 1000) + ",";
   json += "\"heaterOn\":" + String(heaterOn ? "true" : "false") + ",";
+  json += "\"cookTemperatureX10\":" + String(cookTemperatureX10) + ",";
+  json += "\"cookTemperatureReady\":" + String(cookTemperatureReady() ? "true" : "false") + ",";
   json += "\"drives\":[";
   for (uint8_t i = 0; i < DRIVE_COUNT; i++) {
     if (i > 0) {
@@ -1316,6 +1656,9 @@ String generateHTML() {
     .status b { color: var(--txt); }
     .status.error { border-color: var(--down); background: #fef2f2; color: var(--down); font-weight: 700; }
     .status.error[hidden] { display: none; }
+    #alarm-panel.error { border: 2px solid var(--down); }
+    #alarm-reset { background: var(--down); }
+    #alarm-reset-message { min-height: 20px; margin-top: 8px; }
     .buttons {
       display: grid;
       grid-template-columns: 1fr 1fr;
@@ -1354,7 +1697,7 @@ String generateHTML() {
       gap: 10px;
     }
     .network-fields label { display: grid; gap: 4px; font-size: 14px; }
-    .network-fields input, .network-fields select {
+    .network-fields input, .network-fields select, .cook-time-input {
       min-width: 0;
       padding: 9px;
       border: 1px solid var(--line);
@@ -1371,6 +1714,15 @@ String generateHTML() {
 <body>
   <main>
     <h1>&#1055;&#1077;&#1083;&#1100;&#1084;&#1077;&#1085;&#1077;&#1074;&#1072;&#1088;&#1082;&#1072;</h1>
+    <section id="alarm-panel" class="panel">
+      <h2>Аварийный статус</h2>
+      <div class="status" id="alarm-text" role="status">Загрузка состояния...</div>
+      <form id="alarm-reset-form" action="/alarm/reset" method="post">
+        <button id="alarm-reset" type="submit" disabled>Сбросить аварию</button>
+      </form>
+      <div class="status" id="alarm-reset-hint">Сброс доступен после устранения причины и подъёма корзин.</div>
+      <div id="alarm-reset-message" role="status"></div>
+    </section>
     <div class="status">Режим: <b id="startup-status">)rawliteral";
   html += startupInProgress ? "Инициализация" : "Готов";
   html += R"rawliteral(</b></div>
@@ -1468,6 +1820,19 @@ String generateHTML() {
         </form>
       </div>
     </section>
+    <section class="panel">
+      <h2>Сценарии варки</h2>
+      <div class="status">Порог температуры: <b id="cook-temperature-status"></b></div>
+      <form action="/cook/temperature" method="post">
+        <label>Температура начала, °C (30–100):
+          <input class="cook-time-input" id="cook-temperature-input" name="temperature"
+                 type="number" min="30" max="100" step="0.1" value=")rawliteral";
+  html += String(cookTemperatureX10 / 10.0f, 1);
+  html += R"rawliteral("></label>
+        <button id="cook-temperature-save" type="submit">Задать температуру</button>
+      </form>
+      <div id="cook-command-message" role="status"></div>
+    </section>
     <section class="grid">
 )rawliteral";
 
@@ -1522,6 +1887,38 @@ String generateHTML() {
     }
     html += R"rawliteral(>&#1055;&#1086;&#1076;&#1085;&#1103;&#1090;&#1100;</button>
           </form>
+        </div>
+        <div class="status">Варка: <b id="cook-state-)rawliteral";
+    html += String(i);
+    html += R"rawliteral("></b>; осталось <b id="cook-remaining-)rawliteral";
+    html += String(i);
+    html += R"rawliteral("></b> с</div>
+        <form action="/cook/time" method="post">
+          <input type="hidden" name="drive" value=")rawliteral";
+    html += String(i);
+    html += R"rawliteral(">
+          <label>Время варки, с (1–5999): <input class="cook-time-input" id="cook-time-)rawliteral";
+    html += String(i);
+    html += R"rawliteral(" name="seconds" type="number" min="1" max="5999" value=")rawliteral";
+    html += String(cookCycles[i].setSeconds);
+    html += R"rawliteral("></label>
+          <button id="cook-save-)rawliteral";
+    html += String(i);
+    html += R"rawliteral(" type="submit">Задать время</button>
+        </form>
+        <div class="buttons">
+          <form action="/cook/start" method="post">
+            <input type="hidden" name="drive" value=")rawliteral";
+    html += String(i);
+    html += R"rawliteral("><button id="cook-start-)rawliteral";
+    html += String(i);
+    html += R"rawliteral(" class="down" type="submit">Сварить</button></form>
+          <form action="/cook/cancel" method="post">
+            <input type="hidden" name="drive" value=")rawliteral";
+    html += String(i);
+    html += R"rawliteral("><button id="cook-cancel-)rawliteral";
+    html += String(i);
+    html += R"rawliteral(" class="up" type="submit">Отменить и поднять</button></form>
         </div>
       </article>
 )rawliteral";
@@ -1586,10 +1983,25 @@ String generateHTML() {
         const response = await fetch('/status', { cache: 'no-store' });
         if (!response.ok) return;
         const status = await response.json();
-        document.getElementById('startup-status').textContent = status.startupReady
+        const controlsReady = status.startupReady && !status.alarmActive;
+        const alarmNames = {
+          0: 'Аварий нет',
+          1: 'Ошибка датчиков: верхний уровень есть, нижнего нет',
+          2: 'Таймаут: нижний уровень не достигнут за 5 минут',
+          3: 'Таймаут: верхний уровень не достигнут за 5 минут после нижнего'
+        };
+        document.getElementById('alarm-panel').classList.toggle('error', status.alarmActive);
+        document.getElementById('alarm-text').textContent = alarmNames[status.alarmCode] || 'Неизвестная авария';
+        document.getElementById('alarm-reset').disabled = !status.alarmResetAllowed;
+        document.getElementById('alarm-reset-hint').textContent = status.alarmActive
+          ? 'Устраните причину, дождитесь 3 секунд устойчивых показаний, подъёма корзин и завершения хода слива.'
+          : 'Аварий нет.';
+        document.getElementById('startup-status').textContent = status.alarmActive
+          ? 'Авария: управление заблокировано'
+          : status.startupReady
           ? '\u0413\u043e\u0442\u043e\u0432'
           : '\u0418\u043d\u0438\u0446\u0438\u0430\u043b\u0438\u0437\u0430\u0446\u0438\u044f: \u043a\u043e\u043c\u0430\u043d\u0434\u044b \u043d\u0435\u0434\u043e\u0441\u0442\u0443\u043f\u043d\u044b';
-        document.getElementById('network-save').disabled = !status.startupReady;
+        document.getElementById('network-save').disabled = !controlsReady;
         document.getElementById('ethernet-link').textContent = status.ethernetLinkUp
           ? 'Кабель подключен'
           : 'Нет связи по кабелю';
@@ -1615,21 +2027,24 @@ String generateHTML() {
         document.getElementById('fill-lock').textContent = status.fillValveLockSeconds;
         document.getElementById('drain-lock').textContent = status.drainValveLockSeconds;
         document.getElementById('auto-fill-status').textContent = status.autoFillTimeoutFault
-          ? 'Ошибка: верхний уровень не достигнут за 1 минуту; автодолив отключён до перезапуска'
+          ? status.fillTimeoutFault === 2
+            ? 'Ошибка: нижний уровень не достигнут за 5 минут; автодолив отключён до сброса аварии'
+            : 'Ошибка: верхний уровень не достигнут за 5 минут после нижнего; автодолив отключён до сброса аварии'
+          : status.alarmActive ? 'Заблокирован аварией'
           : status.autoFillActive ? 'Подливает воду'
           : status.upperLevelValid && status.upperLevelActive
             ? 'Верхний уровень уже достигнут: открытие залива запрещено'
           : 'Ожидание';
         document.getElementById('auto-fill-next').textContent = status.autoFillNextCheckSeconds;
         document.getElementById('fill-close').disabled =
-          !status.startupReady || status.fillValveOn;
+          !controlsReady || status.fillValveOn;
         document.getElementById('fill-open').disabled =
-          !status.startupReady || !status.fillValveOn || status.fillValveLockSeconds > 0 ||
+          !controlsReady || !status.fillValveOn || status.fillValveLockSeconds > 0 ||
           !status.upperLevelValid || !status.upperLevelConfirmed || status.upperLevelActive;
         document.getElementById('drain-close').disabled =
-          !status.startupReady || status.drainValveOn || status.drainValveLockSeconds > 0;
+          !controlsReady || status.drainValveOn || status.drainValveLockSeconds > 0;
         document.getElementById('drain-open').disabled =
-          !status.startupReady || !status.drainValveOn || status.drainValveLockSeconds > 0;
+          !controlsReady || !status.drainValveOn || status.drainValveLockSeconds > 0;
         document.getElementById('heater-state').textContent = status.heaterOn
           ? '\u0412\u043a\u043b\u044e\u0447\u0435\u043d'
           : '\u0412\u044b\u043a\u043b\u044e\u0447\u0435\u043d';
@@ -1639,17 +2054,40 @@ String generateHTML() {
             ? 'Запрет: ошибка датчиков уровня'
             : 'Запрет: нижний уровень воды недостаточен';
         document.getElementById('heater-enable').disabled =
-          !status.startupReady || !status.heaterAllowed;
-        document.getElementById('heater-disable').disabled = !status.startupReady;
+          !controlsReady || !status.heaterAllowed;
+        document.getElementById('heater-disable').disabled = !controlsReady;
+        document.getElementById('cook-temperature-status').textContent =
+          `${(status.cookTemperatureX10 / 10).toFixed(1)} °C; ` +
+          (status.cookTemperatureReady ? 'достигнута' : 'ожидание нагрева');
+        const temperatureInput = document.getElementById('cook-temperature-input');
+        if (document.activeElement !== temperatureInput) {
+          temperatureInput.value = (status.cookTemperatureX10 / 10).toFixed(1);
+        }
+        document.getElementById('cook-temperature-save').disabled = !controlsReady;
         status.drives.forEach((drive, index) => {
           document.getElementById(`sequence-${index}`).textContent = sequences[drive.sequence] || drive.sequence;
           document.getElementById(`position-${index}`).textContent = positions[drive.position] || drive.position;
           document.getElementById(`direction-${index}`).textContent = directions[drive.direction] || drive.direction;
           document.getElementById(`remaining-${index}`).textContent = `${drive.remainingSeconds} \u0441\u0435\u043a`;
           document.getElementById(`lower-${index}`).disabled =
-            !status.startupReady || !drive.canLower;
+            !controlsReady || !drive.canLower || drive.canCancelCook;
           document.getElementById(`raise-${index}`).disabled =
-            !status.startupReady || !drive.canRaise;
+            !controlsReady || !drive.canRaise || drive.canCancelCook;
+          document.getElementById(`cook-state-${index}`).textContent =
+            ['Ожидание', 'Ожидание температуры', 'Опускается', 'Варится',
+             'Поднимается', 'Готово'][drive.cookState];
+          document.getElementById(`cook-remaining-${index}`).textContent =
+            drive.cookRemainingSeconds;
+          document.getElementById(`cook-time-${index}`).value =
+            document.activeElement === document.getElementById(`cook-time-${index}`)
+              ? document.getElementById(`cook-time-${index}`).value
+              : drive.cookTimeSeconds;
+          document.getElementById(`cook-start-${index}`).disabled =
+            !controlsReady || !drive.canStartCook;
+          document.getElementById(`cook-cancel-${index}`).disabled =
+            !controlsReady || !drive.canCancelCook;
+          document.getElementById(`cook-save-${index}`).disabled =
+            !controlsReady || drive.canCancelCook || drive.cookState === 4;
         });
       } catch (error) {
       }
@@ -1663,6 +2101,21 @@ String generateHTML() {
     }
     document.getElementById('network-mode').addEventListener('change', updateNetworkMode);
     updateNetworkMode();
+
+    document.getElementById('alarm-reset-form').addEventListener('submit', async (event) => {
+      event.preventDefault();
+      if (!window.confirm('Сбросить аварию? Убедитесь, что причина устранена.')) return;
+      const message = document.getElementById('alarm-reset-message');
+      try {
+        const response = await fetch('/alarm/reset', { method: 'POST', cache: 'no-store' });
+        message.textContent = response.ok ? 'Авария сброшена. Дождитесь закрытия кранов.' : await response.text();
+        message.style.color = response.ok ? 'var(--up)' : 'var(--down)';
+        await refreshStatus();
+      } catch (error) {
+        message.textContent = 'Нет связи с устройством';
+        message.style.color = 'var(--down)';
+      }
+    });
 
     document.getElementById('network-form').addEventListener('submit', async (event) => {
       event.preventDefault();
@@ -1680,23 +2133,25 @@ String generateHTML() {
       }
     });
 
-    document.querySelectorAll('form:not(#network-form)').forEach((form) => {
+    document.querySelectorAll('form:not(#network-form):not(#alarm-reset-form)').forEach((form) => {
       form.addEventListener('submit', async (event) => {
         event.preventDefault();
-        const isValve = form.getAttribute('action') === '/valve';
-        const message = document.getElementById('valve-command-message');
+        const action = form.getAttribute('action');
+        const isValve = action === '/valve';
+        const isCook = action.startsWith('/cook/');
+        const message = document.getElementById(isCook ? 'cook-command-message' : 'valve-command-message');
         try {
           const body = new URLSearchParams(new FormData(form));
           const response = await fetch(form.action, {
             method: 'POST', body, cache: 'no-store'
           });
-          if (isValve) {
+          if (isValve || isCook) {
             message.textContent = response.ok ? '' : await response.text();
             message.style.color = 'var(--down)';
           }
           await refreshStatus();
         } catch (error) {
-          if (isValve) message.textContent = 'Нет связи с устройством';
+          if (isValve || isCook) message.textContent = 'Нет связи с устройством';
         }
       });
     });
@@ -1731,12 +2186,26 @@ void handleStatus() {
 }
 
 bool rejectCommandDuringStartup() {
-  if (!startupInProgress) {
-    return false;
+  if (startupInProgress) {
+    server.sendHeader("Retry-After", "1");
+    server.send(503, "text/plain; charset=UTF-8", "Инициализация: дождитесь закрытия кранов и подъёма приводов");
+    return true;
   }
-  server.sendHeader("Retry-After", "1");
-  server.send(503, "text/plain; charset=UTF-8", "Инициализация: дождитесь закрытия кранов и подъёма приводов");
-  return true;
+  if (alarmCode != ALARM_NONE) {
+    server.send(423, "text/plain; charset=UTF-8", "Авария: управление заблокировано до сброса ошибки");
+    return true;
+  }
+  return false;
+}
+
+void handleAlarmReset() {
+  if (!canResetAlarm()) {
+    server.send(409, "text/plain; charset=UTF-8",
+                "Сброс невозможен: устраните причину аварии и дождитесь подъёма корзин и завершения хода слива");
+    return;
+  }
+  resetAlarm();
+  server.send(204, "text/plain", "");
 }
 
 void handleLower() {
@@ -1744,6 +2213,10 @@ void handleLower() {
     return;
   }
   uint8_t driveIndex = webDriveArg();
+  if (validDriveIndex(driveIndex) && cookCycleActive(driveIndex)) {
+    server.send(409, "text/plain; charset=UTF-8", "Идёт сценарий варки этой корзины");
+    return;
+  }
   if (validDriveIndex(driveIndex)) {
     startLowerSequence(driveIndex);
   }
@@ -1755,9 +2228,79 @@ void handleRaise() {
     return;
   }
   uint8_t driveIndex = webDriveArg();
+  if (validDriveIndex(driveIndex) && cookCycleActive(driveIndex)) {
+    server.send(409, "text/plain; charset=UTF-8", "Идёт сценарий варки этой корзины");
+    return;
+  }
   if (validDriveIndex(driveIndex)) {
     startRaiseSequence(driveIndex);
   }
+  server.send(204, "text/plain", "");
+}
+
+void handleCookTime() {
+  if (rejectCommandDuringStartup()) {
+    return;
+  }
+  uint8_t driveIndex = webDriveArg();
+  if (!validDriveIndex(driveIndex) || !server.hasArg("seconds")) {
+    server.send(400, "text/plain; charset=UTF-8", "Неверная корзина или время");
+    return;
+  }
+  String text = server.arg("seconds");
+  long seconds = text.toInt();
+  if (seconds < 1 || seconds > 5999 || text != String(seconds) || cookCycleActive(driveIndex)) {
+    server.send(409, "text/plain; charset=UTF-8", "Время 1–5999 секунд; сценарий должен быть остановлен");
+    return;
+  }
+  cookCycles[driveIndex].setSeconds = static_cast<uint16_t>(seconds);
+  server.send(204, "text/plain", "");
+}
+
+void handleCookTemperature() {
+  if (rejectCommandDuringStartup()) {
+    return;
+  }
+  if (!server.hasArg("temperature")) {
+    server.send(400, "text/plain; charset=UTF-8", "Не указана температура");
+    return;
+  }
+  String text = server.arg("temperature");
+  float temperature = text.toFloat();
+  uint16_t tenths = static_cast<uint16_t>(lroundf(temperature * 10.0f));
+  if (temperature < 30.0f || temperature > 100.0f ||
+      abs(temperature * 10.0f - tenths) > 0.01f) {
+    server.send(400, "text/plain; charset=UTF-8", "Температура должна быть от 30 до 100 °C с шагом 0,1");
+    return;
+  }
+  cookTemperatureX10 = tenths;
+  server.send(204, "text/plain", "");
+}
+
+void handleCookStart() {
+  if (rejectCommandDuringStartup()) {
+    return;
+  }
+  uint8_t driveIndex = webDriveArg();
+  if (!canStartCook(driveIndex)) {
+    server.send(409, "text/plain; charset=UTF-8", "Нужны включённый ТЭН, вода, закрытый слив, свободная поднятая корзина и настройки встряхивания");
+    return;
+  }
+  startCook(driveIndex);
+  server.send(204, "text/plain", "");
+}
+
+void handleCookCancel() {
+  if (rejectCommandDuringStartup()) {
+    return;
+  }
+  uint8_t driveIndex = webDriveArg();
+  if (!validDriveIndex(driveIndex) || cookCycles[driveIndex].state < COOK_WAIT_TEMPERATURE ||
+      cookCycles[driveIndex].state > COOK_RUNNING) {
+    server.send(409, "text/plain; charset=UTF-8", "Нет сценария, который можно отменить");
+    return;
+  }
+  cancelCook(driveIndex);
   server.send(204, "text/plain", "");
 }
 
@@ -1873,12 +2416,12 @@ void setup() {
   delay(200);
   mb.server(MODBUS_TCP_PORT);
   mb.addHreg(REG_STAT_MODE, 1, 2);
-  mb.addHreg(REG_LOWER_TIME_MS, 0, REG_COMMAND_DRIVE - REG_LOWER_TIME_MS + 1);
+  mb.addHreg(REG_LOWER_TIME_MS, 0, REG_COOK_TIME_BASE + DRIVE_COUNT - REG_LOWER_TIME_MS);
   mb.addIreg(INPUT_UPTIME_HOURS);
   mb.addIreg(INPUT_END_BASE, 0, DRIVE_COUNT * 2);
   mb.addIreg(INPUT_RELAY_BASE, 0, RELAY_CHANNEL_COUNT);
   mb.addIreg(INPUT_TEMPERATURE_X10, 0, INPUT_VALVE_LOCK_SECONDS - INPUT_TEMPERATURE_X10 + 1);
-  mb.addIreg(INPUT_DRIVE_BASE, 0, INPUT_AUTO_FILL_NEXT_SECONDS - INPUT_DRIVE_BASE + 1);
+  mb.addIreg(INPUT_DRIVE_BASE, 0, INPUT_COOK_REMAINING_BASE + DRIVE_COUNT - INPUT_DRIVE_BASE);
   mb.onRequest(validateModbusRequest);
   mb.onRequestSuccess(onModbusRequestSuccess);
   modbusReady = true;
@@ -1889,8 +2432,13 @@ void setup() {
 
   server.on("/", HTTP_GET, handleRoot);
   server.on("/status", HTTP_GET, handleStatus);
+  server.on("/alarm/reset", HTTP_POST, handleAlarmReset);
   server.on("/lower", HTTP_POST, handleLower);
   server.on("/raise", HTTP_POST, handleRaise);
+  server.on("/cook/time", HTTP_POST, handleCookTime);
+  server.on("/cook/temperature", HTTP_POST, handleCookTemperature);
+  server.on("/cook/start", HTTP_POST, handleCookStart);
+  server.on("/cook/cancel", HTTP_POST, handleCookCancel);
   server.on("/valve", HTTP_POST, handleValve);
   server.on("/heater", HTTP_POST, handleHeater);
   server.on("/network", HTTP_POST, handleNetworkSettings);
@@ -1939,9 +2487,16 @@ void loop() {
   uint32_t nowMs = millis();
   updateDallasTemperature(nowMs);
   updateFloatSensor();
-  updateAutoFill(nowMs);
+  if (levelSensorConflict()) {
+    enterAlarm(ALARM_LEVEL_CONFLICT);
+  }
+  updateAlarmResetReadiness(millis());
+  updateAutoFill(millis());
   if (heaterOn && !heaterInterlockOk()) {
     setHeater(false);
+  }
+  for (uint8_t i = 0; i < DRIVE_COUNT; i++) {
+    updateCookCycle(i, nowMs);
   }
   mb.task();
   dnsServer.processNextRequest();

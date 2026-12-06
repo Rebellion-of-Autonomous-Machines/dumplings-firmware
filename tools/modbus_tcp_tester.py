@@ -23,6 +23,10 @@ REG_PROTOCOL_VERSION = 17
 REG_COMMAND_DRIVE = 18
 REG_COOK_TEMPERATURE_X10 = 19
 REG_COOK_TIME_BASE = 20
+REG_THERMOSTAT_HYSTERESIS_X10 = 23
+REG_THERMOSTAT_MIN_ON_SECONDS = 24
+REG_THERMOSTAT_MIN_OFF_SECONDS = 25
+REG_COOK_READY_DELTA_X10 = 26
 INPUT_UPTIME_HOURS = 0
 INPUT_END_BASE = 20
 INPUT_RELAY_BASE = 50
@@ -43,6 +47,12 @@ INPUT_AUTO_FILL_NEXT_SECONDS = 97
 INPUT_ALARM_RESET_READY = 98
 INPUT_COOK_STATE_BASE = 99
 INPUT_COOK_REMAINING_BASE = 102
+INPUT_HEATING_ENABLE = 105
+INPUT_CONTACTOR_LOCK_SECONDS = 106
+INPUT_THERMOSTAT_ON_X10 = 107
+INPUT_THERMOSTAT_OFF_X10 = 108
+INPUT_TEMPERATURE_RATE_X100 = 109
+INPUT_LEARNED_CYCLES = 110
 REGS_PER_DRIVE = 5
 MODE_LOWER_BASE = 11
 MODE_RAISE_BASE = 14
@@ -87,7 +97,10 @@ POSITION_TEXT = {
 }
 
 VALVE_STATE_TEXT = {0: "OPEN", 1: "CLOSED"}
-HEATER_STATE_TEXT = {0: "OFF/READY", 1: "ON", 2: "OFF/BLOCKED"}
+HEATER_STATE_TEXT = {
+    0: "OFF/READY", 1: "CONTACTOR ON", 2: "OFF/BLOCKED",
+    3: "THERMOSTAT ON / CONTACTOR OFF",
+}
 
 
 class App:
@@ -112,7 +125,11 @@ class App:
         self.shake_up_var = tk.StringVar(value="250")
         self.shake_down_var = tk.StringVar(value="250")
         self.shake_count_var = tk.StringVar(value="8")
-        self.cook_temperature_var = tk.StringVar(value="95.0")
+        self.cook_temperature_var = tk.StringVar(value="98.0")
+        self.hysteresis_var = tk.StringVar(value="2.0")
+        self.min_on_var = tk.StringVar(value="60")
+        self.min_off_var = tk.StringVar(value="60")
+        self.ready_delta_var = tk.StringVar(value="2.0")
         self.cook_time_vars = [
             tk.StringVar(value="300") for _ in range(DRIVE_COUNT)
         ]
@@ -122,7 +139,7 @@ class App:
             tk.StringVar(value="-") for _ in range(DRIVE_COUNT)
         ]
         self.valve_status_var = tk.StringVar(value="Fill=0 Drain=0")
-        self.heater_status_var = tk.StringVar(value="Heater=0")
+        self.heater_status_var = tk.StringVar(value="Thermostat=0")
         self.lower_buttons = []
         self.raise_buttons = []
         self.raise_plain_buttons = []
@@ -209,7 +226,9 @@ class App:
         )
         timing_save_button.grid(row=2, column=1, pady=(8, 0), sticky="w")
         self.command_buttons.extend((timing_write_button, timing_save_button))
-        ttk.Label(timing, text="Cook °C:").grid(row=3, column=0, sticky="w")
+        ttk.Label(timing, text="Water target °C:").grid(
+            row=3, column=0, sticky="w"
+        )
         cook_temperature_entry = ttk.Entry(
             timing, textvariable=self.cook_temperature_var, width=10
         )
@@ -217,13 +236,26 @@ class App:
         self.timing_entries[str(self.cook_temperature_var)] = (
             cook_temperature_entry
         )
+        thermostat_fields = (
+            ("Hysteresis °C", self.hysteresis_var, 4, 0),
+            ("Min ON s", self.min_on_var, 4, 2),
+            ("Min OFF s", self.min_off_var, 5, 0),
+            ("Cook delta °C", self.ready_delta_var, 5, 2),
+        )
+        for label, variable, row, column in thermostat_fields:
+            ttk.Label(timing, text=label + ":").grid(
+                row=row, column=column, sticky="w"
+            )
+            entry = ttk.Entry(timing, textvariable=variable, width=10)
+            entry.grid(row=row, column=column + 1, sticky="w")
+            self.timing_entries[str(variable)] = entry
         cook_temperature_button = ttk.Button(
             timing,
-            text="Write cook temperature",
-            command=self.write_cook_temperature,
+            text="Write thermostat settings",
+            command=self.write_thermostat_settings,
         )
         cook_temperature_button.grid(
-            row=3, column=2, columnspan=2, sticky="w"
+            row=6, column=0, columnspan=4, sticky="w"
         )
         self.command_buttons.append(cook_temperature_button)
 
@@ -429,7 +461,7 @@ class App:
     def _reset_runtime_ui(self):
         self.values_var.set("-")
         self.valve_status_var.set("Fill=- Drain=-")
-        self.heater_status_var.set("Heater=-")
+        self.heater_status_var.set("Thermostat=-")
         self.reset_alarm_button.state(["disabled"])
         for button in self.valve_buttons.values():
             button.state(["disabled"])
@@ -505,10 +537,32 @@ class App:
         except Exception as exc:
             messagebox.showerror("Modbus", str(exc))
 
-    def write_cook_temperature(self):
+    def write_thermostat_settings(self):
         try:
-            value = round(float(self.cook_temperature_var.get()) * 10)
-            self.write_reg(REG_COOK_TEMPERATURE_X10, value)
+            values = (
+                (
+                    REG_COOK_TEMPERATURE_X10,
+                    round(float(self.cook_temperature_var.get()) * 10),
+                ),
+                (
+                    REG_THERMOSTAT_HYSTERESIS_X10,
+                    round(float(self.hysteresis_var.get()) * 10),
+                ),
+                (
+                    REG_THERMOSTAT_MIN_ON_SECONDS,
+                    int(self.min_on_var.get()),
+                ),
+                (
+                    REG_THERMOSTAT_MIN_OFF_SECONDS,
+                    int(self.min_off_var.get()),
+                ),
+                (
+                    REG_COOK_READY_DELTA_X10,
+                    round(float(self.ready_delta_var.get()) * 10),
+                ),
+            )
+            for address, value in values:
+                self.write_reg(address, value)
         except Exception as exc:
             messagebox.showerror("Modbus", str(exc))
 
@@ -567,13 +621,13 @@ class App:
         if not self.connected or not self.client:
             return
 
-        holding = [0] * (REG_COOK_TIME_BASE + DRIVE_COUNT)
+        holding = [0] * (REG_COOK_READY_DELTA_X10 + 1)
         holding[0:2] = self.read_regs(0, 2)
         holding[REG_LOWER_TIME_MS :] = self.read_regs(
             REG_LOWER_TIME_MS,
-            REG_COOK_TIME_BASE + DRIVE_COUNT - REG_LOWER_TIME_MS,
+            REG_COOK_READY_DELTA_X10 - REG_LOWER_TIME_MS + 1,
         )
-        inputs = [0] * (INPUT_COOK_REMAINING_BASE + DRIVE_COUNT)
+        inputs = [0] * (INPUT_LEARNED_CYCLES + 1)
         inputs[INPUT_UPTIME_HOURS] = self.read_input_regs(
             INPUT_UPTIME_HOURS, 1
         )[0]
@@ -586,7 +640,7 @@ class App:
             ),
             (
                 INPUT_DRIVE_BASE,
-                INPUT_COOK_REMAINING_BASE + DRIVE_COUNT - INPUT_DRIVE_BASE,
+                INPUT_LEARNED_CYCLES - INPUT_DRIVE_BASE + 1,
             ),
         ):
             inputs[address : address + count] = self.read_input_regs(
@@ -633,6 +687,7 @@ class App:
         fill_state = inputs[INPUT_FILL_STATE]
         drain_state = inputs[INPUT_DRAIN_STATE]
         heater_state = inputs[INPUT_HEATER_STATE]
+        heating_enabled = inputs[INPUT_HEATING_ENABLE] == 1
         valve_lock = inputs[INPUT_VALVE_LOCK_SECONDS]
         fill_lock_seconds = valve_lock & 0xFF
         drain_lock_seconds = valve_lock >> 8
@@ -665,7 +720,9 @@ class App:
                     ["!disabled"] if allowed else ["disabled"]
                 )
         self.heater_status_var.set(
-            f"Heater={HEATER_STATE_TEXT.get(heater_state, 'UNKNOWN')}"
+            f"Thermostat={'ON' if heating_enabled else 'OFF'} "
+            f"Contactor={HEATER_STATE_TEXT.get(heater_state, 'UNKNOWN')} "
+            f"Lock={inputs[INPUT_CONTACTOR_LOCK_SECONDS]}s"
         )
         for button in self.command_buttons:
             button.state(["!disabled"] if controls_ready else ["disabled"])
@@ -695,6 +752,15 @@ class App:
             self.cook_temperature_var.set(
                 f"{holding[REG_COOK_TEMPERATURE_X10] / 10:.1f}"
             )
+        for variable, address, scale in (
+            (self.hysteresis_var, REG_THERMOSTAT_HYSTERESIS_X10, 10),
+            (self.min_on_var, REG_THERMOSTAT_MIN_ON_SECONDS, 1),
+            (self.min_off_var, REG_THERMOSTAT_MIN_OFF_SECONDS, 1),
+            (self.ready_delta_var, REG_COOK_READY_DELTA_X10, 10),
+        ):
+            if not self._entry_focused(variable):
+                value = holding[address] / scale
+                variable.set(f"{value:.1f}" if scale == 10 else str(int(value)))
 
         for drive_index in range(DRIVE_COUNT):
             base = INPUT_DRIVE_BASE + (drive_index * REGS_PER_DRIVE)
@@ -741,7 +807,7 @@ class App:
             )
             self.cook_start_buttons[drive_index].state(
                 ["!disabled"]
-                if controls_ready and heater_state == 1 and top and not busy
+                if controls_ready and heating_enabled and top and not busy
                 and cook_state in (0, 5)
                 else ["disabled"]
             )
@@ -766,6 +832,9 @@ class App:
             1: "Upper level active while lower level is inactive",
             2: "Lower level fill timeout (5 min)",
             3: "Upper level fill timeout (5 min after lower)",
+            4: "Dallas / 1-Wire bus error",
+            5: "Negative water temperature",
+            6: "Water overheat or rapid temperature rise",
         }.get(holding[REG_STAT_ERROR], "Unknown")
         self.values_var.set(
             f"Mode={holding[REG_STAT_MODE]} "
@@ -786,6 +855,11 @@ class App:
             f"CommandResult={command_result} "
             f"({CMD_RESULT_TEXT.get(command_result, 'UNKNOWN')})\n"
             f"Temperature={temperature_text} DallasCount={dallas_count}"
+            f"\nThermostat ON/OFF thresholds="
+            f"{self._to_i16(inputs[INPUT_THERMOSTAT_ON_X10]) / 10:.1f}/"
+            f"{self._to_i16(inputs[INPUT_THERMOSTAT_OFF_X10]) / 10:.1f} C "
+            f"Rate={self._to_i16(inputs[INPUT_TEMPERATURE_RATE_X100]) / 100:.2f} "
+            f"C/min Learned={inputs[INPUT_LEARNED_CYCLES]}"
         )
 
     @staticmethod

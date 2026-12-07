@@ -349,6 +349,8 @@ bool upperLevelCandidate = false;
 bool upperLevelConfirmed = false;
 bool upperSensorValid = false;
 uint32_t upperLevelCandidateAtMs = 0;
+bool levelConflictCandidate = false;
+uint32_t levelConflictCandidateAtMs = 0;
 uint8_t inputExpanderRaw = 0xFF;
 bool fillValveOn = false;
 bool drainValveOn = false;
@@ -381,6 +383,7 @@ void syncValveModbusRegisters();
 void syncHeaterModbusRegisters();
 bool heaterInterlockOk();
 void enforceHeaterInterlock();
+void setHeater(bool enabled);
 void enterAlarm(AlarmCode code);
 bool canResetAlarm();
 void resetAlarm();
@@ -605,6 +608,7 @@ void updateFloatSensor() {
     upperLevelRawActive = false;
     upperLevelConfirmed = false;
     upperLevelCandidateAtMs = 0;
+    levelConflictCandidate = false;
     return;
   }
 
@@ -624,6 +628,11 @@ void updateFloatSensor() {
     upperLevelActive = upperLevelCandidate;
     upperLevelConfirmed = true;
   }
+  bool conflictSample = upperSample && !floatSensorActive;
+  if (conflictSample && !levelConflictCandidate) {
+    levelConflictCandidateAtMs = nowMs;
+  }
+  levelConflictCandidate = conflictSample;
 }
 
 void updateDallasTemperature(uint32_t nowMs) {
@@ -758,6 +767,9 @@ void setFillValve(bool enabled) {
 }
 
 void setDrainValve(bool enabled) {
+  if (!enabled && (heatingEnabled || heaterOn)) {
+    setHeater(false);
+  }
   bool changed = drainValveOn != enabled;
   drainValveOn = enabled;
   setRelayChannel(DRAIN_VALVE_CHANNEL, enabled);
@@ -821,7 +833,8 @@ uint16_t valveStatusBits() {
 }
 
 bool levelSensorConflict() {
-  return upperSensorValid && upperLevelRawActive && !floatSensorActive;
+  return upperSensorValid && levelConflictCandidate &&
+         millis() - levelConflictCandidateAtMs >= UPPER_LEVEL_DEBOUNCE_MS;
 }
 
 bool alarmCauseCleared() {
@@ -837,11 +850,8 @@ bool alarmCauseCleared() {
   if (!upperSensorValid || levelSensorConflict()) {
     return false;
   }
-  if (alarmCode == ALARM_LOWER_TIMEOUT) {
-    return floatSensorActive;
-  }
-  if (alarmCode == ALARM_UPPER_TIMEOUT) {
-    return floatSensorActive && upperLevelRawActive;
+  if (alarmCode == ALARM_LOWER_TIMEOUT || alarmCode == ALARM_UPPER_TIMEOUT) {
+    return true;
   }
   return alarmCode == ALARM_LEVEL_CONFLICT;
 }
@@ -855,7 +865,8 @@ void updateAlarmResetReadiness(uint32_t nowMs) {
 }
 
 bool heaterInterlockOk() {
-  return alarmCode == ALARM_NONE && floatSensorActive && !levelSensorConflict() &&
+  return alarmCode == ALARM_NONE && drainValveOn && floatSensorActive &&
+         !levelSensorConflict() &&
          isfinite(waterTemperatureC) && lastValidTemperatureMs != 0 &&
          millis() - lastValidTemperatureMs <= TEMPERATURE_STALE_MS;
 }
@@ -2366,6 +2377,8 @@ String generateHTML() {
           ? 'Готово: уровень воды и датчик температуры в норме'
           : status.levelSensorConflict
             ? 'Запрет: ошибка датчиков уровня'
+            : !status.drainValveOn
+              ? 'Запрет: слив открыт'
             : !status.floatSensorActive
               ? 'Запрет: нижний уровень воды недостаточен'
               : 'Запрет: ошибка датчика температуры';
@@ -2733,7 +2746,7 @@ void handleHeater() {
   }
   bool enabled = server.arg("state") == "1";
   if (enabled && !heaterInterlockOk()) {
-    server.send(409, "text/plain; charset=UTF-8", "Нагрев запрещён: проверьте уровень воды и датчик Dallas");
+    server.send(409, "text/plain; charset=UTF-8", "Нагрев запрещён: закройте слив, проверьте уровень воды и датчик Dallas");
     return;
   }
   setHeater(enabled);

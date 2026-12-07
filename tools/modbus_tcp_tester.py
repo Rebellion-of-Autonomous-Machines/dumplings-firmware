@@ -112,7 +112,7 @@ class App:
 
         self.client = None
         self.connected = False
-        self.host_var = tk.StringVar(value="192.168.1.240")
+        self.host_var = tk.StringVar(value="192.168.86.105")
         self.tcp_port_var = tk.StringVar(value="502")
         self.slave_var = tk.StringVar(value="1")
         self.status_var = tk.StringVar(value="Not connected")

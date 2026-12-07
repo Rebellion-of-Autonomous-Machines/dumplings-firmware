@@ -44,8 +44,8 @@ static const int8_t KC_ETH_POWER_PIN = -1;
 static const uint8_t KC_ETH_MDC_PIN = 23;
 static const uint8_t KC_ETH_MDIO_PIN = 18;
 static const uint16_t MODBUS_TCP_PORT = 502;
-static const IPAddress DEFAULT_ETHERNET_IP(192, 168, 1, 240);
-static const IPAddress DEFAULT_ETHERNET_GATEWAY(192, 168, 1, 1);
+static const IPAddress DEFAULT_ETHERNET_IP(192, 168, 86, 105);
+static const IPAddress DEFAULT_ETHERNET_GATEWAY(192, 168, 86, 1);
 static const IPAddress DEFAULT_ETHERNET_SUBNET(255, 255, 255, 0);
 
 struct NetworkSettings {

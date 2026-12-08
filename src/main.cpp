@@ -21,11 +21,11 @@ static const bool FLOAT_SENSOR_ACTIVE_LOW = true;
 static const bool UPPER_LEVEL_ACTIVE_LOW = false;
 static const uint32_t UPPER_LEVEL_DEBOUNCE_MS = 3000;
 static const uint32_t ALARM_RESET_STABLE_MS = 3000;
-static const uint32_t AUTO_FILL_INTERVAL_MS = 20UL * 60UL * 1000UL;
+static const uint32_t AUTO_FILL_INTERVAL_MS = 2UL * 60UL * 1000UL;
 static const uint32_t MAX_FILL_STAGE_MS = 5UL * 60UL * 1000UL;
 static const uint8_t DALLAS_PIN = 32;
 static const uint32_t TEMPERATURE_READ_INTERVAL_MS = 1000;
-static const uint32_t TEMPERATURE_STALE_MS = 3000;
+static const uint32_t TEMPERATURE_ALARM_TIMEOUT_MS = 60UL * 1000UL;
 static const float WATER_OVERHEAT_C = 105.0f;
 static const float WATER_OVERHEAT_RESET_C = 103.0f;
 static const float WATER_RAPID_RISE_C_PER_SECOND = 10.0f;
@@ -44,6 +44,7 @@ static const int8_t KC_ETH_POWER_PIN = -1;
 static const uint8_t KC_ETH_MDC_PIN = 23;
 static const uint8_t KC_ETH_MDIO_PIN = 18;
 static const uint16_t MODBUS_TCP_PORT = 502;
+static const uint32_t MODBUS_CLIENT_IDLE_TIMEOUT_MS = 3UL * 60UL * 1000UL;
 static const IPAddress DEFAULT_ETHERNET_IP(192, 168, 86, 105);
 static const IPAddress DEFAULT_ETHERNET_GATEWAY(192, 168, 86, 1);
 static const IPAddress DEFAULT_ETHERNET_SUBNET(255, 255, 255, 0);
@@ -81,7 +82,42 @@ uint8_t shakeCount = 8;
 
 WebServer server(80);
 DNSServer dnsServer;
-ModbusTCP mb;
+class IdleTimeoutModbusTCP : public ModbusTCP {
+ public:
+  void task() {
+    uint32_t nowMs = millis();
+    for (uint8_t clientIndex = 0; clientIndex < MODBUSIP_MAX_CLIENTS; clientIndex++) {
+      WiFiClient* client = tcpclient[clientIndex];
+      if (!client || !client->connected()) {
+        clientPorts[clientIndex] = 0;
+        continue;
+      }
+      uint32_t clientIp = static_cast<uint32_t>(client->remoteIP());
+      uint16_t clientPort = client->remotePort();
+      if (clientPorts[clientIndex] != clientPort || clientIps[clientIndex] != clientIp) {
+        clientIps[clientIndex] = clientIp;
+        clientPorts[clientIndex] = clientPort;
+        lastActivityMs[clientIndex] = nowMs;
+      } else if (client->available() > 0) {
+        lastActivityMs[clientIndex] = nowMs;
+      } else if (nowMs - lastActivityMs[clientIndex] >= MODBUS_CLIENT_IDLE_TIMEOUT_MS) {
+        client->stop();
+        delete client;
+        tcpclient[clientIndex] = nullptr;
+        tcpServerConnection &= ~(1U << clientIndex);
+        clientPorts[clientIndex] = 0;
+      }
+    }
+    ModbusTCP::task();
+  }
+
+ private:
+  uint32_t clientIps[MODBUSIP_MAX_CLIENTS] = {};
+  uint16_t clientPorts[MODBUSIP_MAX_CLIENTS] = {};
+  uint32_t lastActivityMs[MODBUSIP_MAX_CLIENTS] = {};
+};
+
+IdleTimeoutModbusTCP mb;
 Preferences preferences;
 OneWire oneWire(DALLAS_PIN);
 DallasTemperature dallasSensors(&oneWire);
@@ -91,53 +127,66 @@ static const uint16_t DNS_PORT = 53;
 enum ModbusReg : uint16_t {
   REG_STAT_MODE = 0,
   REG_STAT_ERROR = 1,
-  REG_LOWER_TIME_MS = 7,
-  REG_RAISE_FULL_TIME_MS = 8,
-  REG_RAISE_BEFORE_SHAKE_MS = 9,
-  REG_SHAKE_UP_TIME_MS = 10,
-  REG_SHAKE_DOWN_TIME_MS = 11,
-  REG_SHAKE_COUNT = 12,
-  REG_VALVE_CONTROL = 13,
-  REG_HEATER_CONTROL = 14,
-  REG_SERVICE_COMMAND = 15,
-  REG_COMMAND_RESULT = 16,
-  REG_PROTOCOL_VERSION = 17,
-  REG_COMMAND_DRIVE = 18,
-  REG_COOK_TEMPERATURE_X10 = 19,
-  REG_COOK_TIME_BASE = 20,
-  REG_THERMOSTAT_HYSTERESIS_X10 = 23,
-  REG_THERMOSTAT_MIN_ON_SECONDS = 24,
-  REG_THERMOSTAT_MIN_OFF_SECONDS = 25,
-  REG_COOK_READY_DELTA_X10 = 26
+  REG_MAN_TEMPERATURE_C = 6,
+  REG_HEATER_CONTROL = 7,
+  REG_FILL_CONTROL = 8,
+  REG_BASKET_BASE = 100,
+  REG_BASKET_STRIDE = 100,
+  REG_LOWER_TIME_MS = 400,
+  REG_RAISE_FULL_TIME_MS = 401,
+  REG_RAISE_BEFORE_SHAKE_MS = 402,
+  REG_SHAKE_UP_TIME_MS = 403,
+  REG_SHAKE_DOWN_TIME_MS = 404,
+  REG_SHAKE_COUNT = 405,
+  REG_VALVE_CONTROL = 406,
+  REG_SERVICE_COMMAND = 407,
+  REG_COMMAND_RESULT = 408,
+  REG_PROTOCOL_VERSION = 409,
+  REG_COMMAND_DRIVE = 410,
+  REG_COOK_TEMPERATURE_X10 = 411,
+  REG_COOK_TIME_BASE = 412,
+  REG_THERMOSTAT_HYSTERESIS_X10 = 415,
+  REG_THERMOSTAT_MIN_ON_SECONDS = 416,
+  REG_THERMOSTAT_MIN_OFF_SECONDS = 417,
+  REG_COOK_READY_DELTA_X10 = 418
 };
 
 enum ModbusInputReg : uint16_t {
   INPUT_UPTIME_HOURS = 0,
-  INPUT_END_BASE = 20,
-  INPUT_RELAY_BASE = 50,
-  INPUT_TEMPERATURE_X10 = 70,
-  INPUT_DALLAS_COUNT = 71,
-  INPUT_FLOAT_SENSOR = 72,
-  INPUT_VALVE_STATUS = 73,
-  INPUT_HEATER_STATUS = 74,
-  INPUT_GLOBAL_STATUS = 75,
-  INPUT_FILL_STATE = 76,
-  INPUT_DRAIN_STATE = 77,
-  INPUT_HEATER_STATE = 78,
-  INPUT_VALVE_LOCK_SECONDS = 79,
-  INPUT_DRIVE_BASE = 80,
-  INPUT_UPPER_LEVEL = 95,
-  INPUT_AUTO_FILL_STATE = 96,
-  INPUT_AUTO_FILL_NEXT_SECONDS = 97,
-  INPUT_ALARM_RESET_READY = 98,
-  INPUT_COOK_STATE_BASE = 99,
-  INPUT_COOK_REMAINING_BASE = 102,
-  INPUT_HEATING_ENABLE = 105,
-  INPUT_CONTACTOR_LOCK_SECONDS = 106,
-  INPUT_THERMOSTAT_ON_X10 = 107,
-  INPUT_THERMOSTAT_OFF_X10 = 108,
-  INPUT_TEMPERATURE_RATE_X100 = 109,
-  INPUT_LEARNED_CYCLES = 110
+  INPUT_HEAT_HOURS = 1,
+  INPUT_WATER_TEMPERATURE_X10 = 2,
+  INPUT_WATER_LEVEL = 3,
+  INPUT_FILL_ACTIVE = 4,
+  INPUT_WATER_READY = 5,
+  INPUT_HEAT_OPERATION = 6,
+  INPUT_HEAT_ERROR = 7,
+  INPUT_BASKET_BASE = 100,
+  INPUT_BASKET_STRIDE = 100,
+  INPUT_END_BASE = 420,
+  INPUT_RELAY_BASE = 450,
+  INPUT_TEMPERATURE_X10 = 470,
+  INPUT_DALLAS_COUNT = 471,
+  INPUT_FLOAT_SENSOR = 472,
+  INPUT_VALVE_STATUS = 473,
+  INPUT_HEATER_STATUS = 474,
+  INPUT_GLOBAL_STATUS = 475,
+  INPUT_FILL_STATE = 476,
+  INPUT_DRAIN_STATE = 477,
+  INPUT_HEATER_STATE = 478,
+  INPUT_VALVE_LOCK_SECONDS = 479,
+  INPUT_DRIVE_BASE = 480,
+  INPUT_UPPER_LEVEL = 495,
+  INPUT_AUTO_FILL_STATE = 496,
+  INPUT_AUTO_FILL_NEXT_SECONDS = 497,
+  INPUT_ALARM_RESET_READY = 498,
+  INPUT_COOK_STATE_BASE = 499,
+  INPUT_COOK_REMAINING_BASE = 502,
+  INPUT_HEATING_ENABLE = 505,
+  INPUT_CONTACTOR_LOCK_SECONDS = 506,
+  INPUT_THERMOSTAT_ON_X10 = 507,
+  INPUT_THERMOSTAT_OFF_X10 = 508,
+  INPUT_TEMPERATURE_RATE_X100 = 509,
+  INPUT_LEARNED_CYCLES = 510
 };
 
 enum ModbusCommand : uint16_t {
@@ -331,10 +380,11 @@ DriveConfig driveConfigs[DRIVE_COUNT] = {
 
 DriveState drives[DRIVE_COUNT];
 CookCycle cookCycles[DRIVE_COUNT] = {
-  {COOK_IDLE, 300, 0, 0},
-  {COOK_IDLE, 300, 0, 0},
-  {COOK_IDLE, 300, 0, 0}
+  {COOK_IDLE, 20, 0, 0},
+  {COOK_IDLE, 20, 0, 0},
+  {COOK_IDLE, 20, 0, 0}
 };
+uint16_t basketModes[DRIVE_COUNT] = {1, 1, 1};
 ThermalAnticipation thermalAnticipation;
 uint16_t cookTemperatureX10 = 980;
 uint16_t thermostatHysteresisX10 = 20;
@@ -366,12 +416,17 @@ uint32_t lastAutoFillCheckMs = 0;
 bool modbusReady = false;
 bool heaterOn = false;
 bool heatingEnabled = false;
+uint16_t heatOperationStatus = 0;
+uint16_t heatOperationError = 0;
+uint64_t heaterOnAccumulatedUs = 0;
+uint64_t heaterOnStartedAtUs = 0;
 uint32_t contactorLastChangeMs = 0;
 bool contactorHasSwitched = false;
 bool ethernetStarted = false;
 float waterTemperatureC = NAN;
 float rawWaterTemperatureC = NAN;
 uint32_t lastValidTemperatureMs = 0;
+bool temperatureReadValid = false;
 uint32_t temperatureMonitoringStartedMs = 0;
 uint8_t dallasDeviceCount = 0;
 uint32_t lastTemperatureReadMs = 0;
@@ -381,7 +436,9 @@ uint32_t temperatureConversionStartMs = 0;
 void syncModbusRegistersFromState();
 void syncValveModbusRegisters();
 void syncHeaterModbusRegisters();
+bool driveBusy(uint8_t driveIndex);
 bool heaterInterlockOk();
+bool heaterStartAllowed();
 void enforceHeaterInterlock();
 void setHeater(bool enabled);
 void enterAlarm(AlarmCode code);
@@ -543,7 +600,7 @@ void loadTimingSettings() {
     cookReadyDeltaX10 = savedReadyDelta;
   }
   for (uint8_t driveIndex = 0; driveIndex < DRIVE_COUNT; driveIndex++) {
-    if (savedCookTimes[driveIndex] >= 1 && savedCookTimes[driveIndex] <= 5999) {
+    if (savedCookTimes[driveIndex] >= 1) {
       cookCycles[driveIndex].setSeconds = savedCookTimes[driveIndex];
     }
   }
@@ -653,17 +710,22 @@ void updateDallasTemperature(uint32_t nowMs) {
                 (nowMs - lastValidTemperatureMs) > WATER_RAPID_RISE_C_PER_SECOND)) {
       sensorAlarm = ALARM_WATER_OVERHEAT;
     }
-    if (sensorAlarm != ALARM_NONE) {
-      rawWaterTemperatureC = temperatureC;
+    temperatureReadValid = sensorAlarm == ALARM_NONE;
+    if (sensorAlarm != ALARM_NONE && sensorAlarm != ALARM_DALLAS_BUS) {
       waterTemperatureC = NAN;
-      lastValidTemperatureMs = 0;
       thermalAnticipation.resetSamples();
+      rawWaterTemperatureC = temperatureC;
+      lastValidTemperatureMs = 0;
       enterAlarm(sensorAlarm);
-    } else {
+    } else if (sensorAlarm == ALARM_NONE) {
       rawWaterTemperatureC = temperatureC;
       waterTemperatureC = isfinite(waterTemperatureC)
         ? 0.25f * temperatureC + 0.75f * waterTemperatureC : temperatureC;
       lastValidTemperatureMs = nowMs;
+      if (dallasDeviceCount == 0) {
+        dallasSensors.begin();
+        dallasDeviceCount = dallasSensors.getDeviceCount();
+      }
       if (heatingEnabled && alarmCode == ALARM_NONE) {
         thermalAnticipation.sample(waterTemperatureC, nowMs);
       } else {
@@ -840,12 +902,13 @@ bool levelSensorConflict() {
 bool alarmCauseCleared() {
   if (alarmCode == ALARM_DALLAS_BUS || alarmCode == ALARM_DALLAS_RANGE ||
       alarmCode == ALARM_WATER_OVERHEAT) {
-    return isfinite(rawWaterTemperatureC) && isfinite(waterTemperatureC) &&
+    return temperatureReadValid && isfinite(rawWaterTemperatureC) &&
+           isfinite(waterTemperatureC) &&
            rawWaterTemperatureC >= 0.0f &&
            rawWaterTemperatureC < WATER_OVERHEAT_RESET_C &&
            lastValidTemperatureMs != 0 &&
-           millis() - lastValidTemperatureMs <= TEMPERATURE_STALE_MS &&
-           upperSensorValid && !levelSensorConflict();
+           millis() - lastValidTemperatureMs <= TEMPERATURE_ALARM_TIMEOUT_MS &&
+           !levelSensorConflict();
   }
   if (!upperSensorValid || levelSensorConflict()) {
     return false;
@@ -868,7 +931,11 @@ bool heaterInterlockOk() {
   return alarmCode == ALARM_NONE && drainValveOn && floatSensorActive &&
          !levelSensorConflict() &&
          isfinite(waterTemperatureC) && lastValidTemperatureMs != 0 &&
-         millis() - lastValidTemperatureMs <= TEMPERATURE_STALE_MS;
+          millis() - lastValidTemperatureMs <= TEMPERATURE_ALARM_TIMEOUT_MS;
+}
+
+bool heaterStartAllowed() {
+  return temperatureReadValid && heaterInterlockOk();
 }
 
 uint32_t autoFillNextCheckSeconds(uint32_t nowMs) {
@@ -935,12 +1002,19 @@ void setHeaterContactor(bool enabled) {
   if (heaterOn == enabled) {
     return;
   }
+  uint32_t nowMs = millis();
+  uint64_t nowUs = static_cast<uint64_t>(esp_timer_get_time());
+  if (heaterOn) {
+    heaterOnAccumulatedUs += nowUs - heaterOnStartedAtUs;
+  } else {
+    heaterOnStartedAtUs = nowUs;
+  }
   heaterOn = enabled;
   setRelayChannel(HEATER_PHASE_A_CHANNEL, enabled);
   setRelayChannel(HEATER_PHASE_B_CHANNEL, enabled);
   setRelayChannel(HEATER_PHASE_C_CHANNEL, enabled);
   writeRelayOutputs();
-  contactorLastChangeMs = millis();
+  contactorLastChangeMs = nowMs;
   contactorHasSwitched = true;
   if (heatingEnabled && isfinite(waterTemperatureC)) {
     thermalAnticipation.switched(enabled, waterTemperatureC, contactorLastChangeMs);
@@ -957,6 +1031,40 @@ void enforceHeaterInterlock() {
   }
 }
 
+bool anyCookRunning() {
+  for (uint8_t driveIndex = 0; driveIndex < DRIVE_COUNT; driveIndex++) {
+    if (cookCycles[driveIndex].state == COOK_RUNNING) {
+      return true;
+    }
+  }
+  return false;
+}
+
+uint16_t basketModeStatus(uint8_t driveIndex) {
+  if (alarmCode != ALARM_NONE) {
+    return 99;
+  }
+  CookState state = cookCycles[driveIndex].state;
+  if (state >= COOK_WAIT_TEMPERATURE && state <= COOK_RUNNING) {
+    return 11;
+  }
+  if (state == COOK_RAISING) {
+    return basketModes[driveIndex] == 12 ? 12 : 11;
+  }
+  if (basketModes[driveIndex] == 12 && !driveBusy(driveIndex) &&
+      drives[driveIndex].position == POSITION_TOP) {
+    basketModes[driveIndex] = 19;
+  }
+  if (basketModes[driveIndex] == 19 && !driveBusy(driveIndex) &&
+      drives[driveIndex].position == POSITION_TOP) {
+    return 19;
+  }
+  if (driveBusy(driveIndex) || drives[driveIndex].position != POSITION_TOP) {
+    return basketModes[driveIndex] == 12 ? 12 : 0;
+  }
+  return 1;
+}
+
 void updateThermostat(uint32_t nowMs) {
   if (!heatingEnabled) {
     setHeaterContactor(false);
@@ -968,6 +1076,13 @@ void updateThermostat(uint32_t nowMs) {
   }
   if (rawWaterTemperatureC >= WATER_OVERHEAT_C) {
     enterAlarm(ALARM_WATER_OVERHEAT);
+    return;
+  }
+  if (!temperatureReadValid) {
+    return;
+  }
+  if (anyCookRunning()) {
+    setHeaterContactor(true);
     return;
   }
   float targetC = cookTemperatureX10 / 10.0f;
@@ -987,7 +1102,7 @@ void updateThermostat(uint32_t nowMs) {
 }
 
 void setHeater(bool enabled) {
-  heatingEnabled = enabled && heaterInterlockOk();
+  heatingEnabled = enabled && heaterStartAllowed();
   if (!heatingEnabled) {
     setHeaterContactor(false);
   } else {
@@ -1001,8 +1116,8 @@ void syncValveModbusRegisters() {
     return;
   }
 
-  uint16_t bits = valveStatusBits();
-  mb.Hreg(REG_VALVE_CONTROL, bits);
+  mb.Hreg(REG_VALVE_CONTROL, valveStatusBits());
+  mb.Hreg(REG_FILL_CONTROL, fillValveOn ? 0 : 1);
 }
 
 void syncHeaterModbusRegisters() {
@@ -1135,13 +1250,60 @@ bool anyCookCycleActive() {
 }
 
 bool cookTemperatureReady() {
-  return isfinite(waterTemperatureC) &&
+  return temperatureReadValid && isfinite(waterTemperatureC) &&
          waterTemperatureC * 10.0f >= cookTemperatureX10 - cookReadyDeltaX10;
+}
+
+uint16_t heatRequestError() {
+  if (alarmCode != ALARM_NONE) {
+    return 10 + static_cast<uint16_t>(alarmCode);
+  }
+  if (!drainValveOn) {
+    return 2;
+  }
+  if (!floatSensorActive) {
+    return 1;
+  }
+  return 3;
+}
+
+void requestHeatOperation(bool enabled) {
+  if (!enabled) {
+    setHeater(false);
+    heatOperationStatus = 0;
+    heatOperationError = 0;
+    return;
+  }
+  if (heatOperationStatus == 11 && heatingEnabled) {
+    return;
+  }
+  if (!heaterStartAllowed()) {
+    heatOperationStatus = 99;
+    heatOperationError = heatRequestError();
+    return;
+  }
+  setHeater(true);
+  heatOperationStatus = waterTemperatureC * 10.0f >= cookTemperatureX10 ? 19 : 11;
+  heatOperationError = 0;
+}
+
+void updateHeatOperation() {
+  if (alarmCode != ALARM_NONE) {
+    heatOperationStatus = 99;
+    heatOperationError = heatRequestError();
+  } else if ((heatOperationStatus == 11 || heatOperationStatus == 19) && !heatingEnabled) {
+    heatOperationStatus = 99;
+    heatOperationError = heatRequestError();
+  } else if (heatOperationStatus == 11 && temperatureReadValid &&
+             waterTemperatureC * 10.0f >= cookTemperatureX10) {
+    heatOperationStatus = 19;
+    heatOperationError = 0;
+  }
 }
 
 bool canStartCook(uint8_t driveIndex) {
   return validDriveIndex(driveIndex) && !startupInProgress && alarmCode == ALARM_NONE &&
-         heatingEnabled && heaterInterlockOk() && drainValveOn &&
+         heatingEnabled && heaterStartAllowed() && drainValveOn &&
          cookCycles[driveIndex].setSeconds > 0 &&
          shakeCount > 0 && shakeUpTimeMs > 0 && shakeDownTimeMs > 0 &&
          !cookCycleActive(driveIndex) && !driveBusy(driveIndex) &&
@@ -1150,6 +1312,7 @@ bool canStartCook(uint8_t driveIndex) {
 
 void startCook(uint8_t driveIndex) {
   CookCycle& cycle = cookCycles[driveIndex];
+  basketModes[driveIndex] = 11;
   cycle.remainingMs = static_cast<uint32_t>(cycle.setSeconds) * 1000UL;
   cycle.lastTickMs = 0;
   cycle.state = COOK_WAIT_TEMPERATURE;
@@ -1157,6 +1320,7 @@ void startCook(uint8_t driveIndex) {
 
 void cancelCook(uint8_t driveIndex) {
   CookCycle& cycle = cookCycles[driveIndex];
+  basketModes[driveIndex] = 12;
   if (cycle.state == COOK_WAIT_TEMPERATURE) {
     cycle.state = COOK_IDLE;
   } else if (cycle.state == COOK_LOWERING || cycle.state == COOK_RUNNING) {
@@ -1184,6 +1348,7 @@ void updateCookCycle(uint8_t driveIndex, uint32_t nowMs) {
     } else if (!driveBusy(driveIndex)) {
       cycle.state = COOK_RUNNING;
       cycle.lastTickMs = nowMs;
+      updateThermostat(nowMs);
     }
   } else if (cycle.state == COOK_RUNNING) {
     if (!heatingEnabled || !heaterInterlockOk() || !drainValveOn) {
@@ -1199,6 +1364,7 @@ void updateCookCycle(uint8_t driveIndex, uint32_t nowMs) {
     }
   } else if (cycle.state == COOK_RAISING && !driveBusy(driveIndex)) {
     cycle.state = COOK_COMPLETE;
+    basketModes[driveIndex] = 19;
   }
 }
 
@@ -1254,8 +1420,11 @@ void resetAlarm() {
   startupInProgress = true;
   for (uint8_t driveIndex = 0; driveIndex < DRIVE_COUNT; driveIndex++) {
     cookCycles[driveIndex].state = COOK_IDLE;
+    basketModes[driveIndex] = 1;
   }
   setHeater(false);
+  heatOperationStatus = 0;
+  heatOperationError = 0;
   setFillValve(true);
   setDrainValve(true);
   alarmCode = ALARM_NONE;
@@ -1402,10 +1571,10 @@ void syncModbusRegistersFromState() {
   if (anyDriveBusy()) {
     globalStatus |= (1U << 0);
   }
-  if (heaterInterlockOk()) {
+  if (heaterStartAllowed()) {
     globalStatus |= (1U << 1);
   }
-  if (!heaterInterlockOk()) {
+  if (!heaterStartAllowed()) {
     globalStatus |= (1U << 2);
   }
   if (startupInProgress) {
@@ -1417,23 +1586,10 @@ void syncModbusRegistersFromState() {
   if (heatingEnabled) {
     globalStatus |= (1U << 5);
   }
-  uint16_t mode = 1;
-  for (uint8_t driveIndex = 0; driveIndex < DRIVE_COUNT; driveIndex++) {
-    LiftSequence sequence = drives[driveIndex].sequence;
-    if (sequence == SEQUENCE_LOWERING) {
-      mode = 11 + driveIndex;
-      break;
-    }
-    if (sequence >= SEQUENCE_RAISE_INITIAL && sequence <= SEQUENCE_RAISE_FINAL) {
-      mode = 14 + driveIndex;
-      break;
-    }
-    if (sequence == SEQUENCE_DONE) {
-      mode = 19;
-    }
-  }
-  mb.Hreg(REG_STAT_MODE, alarmCode != ALARM_NONE ? 99 : mode);
+  mb.Hreg(REG_STAT_MODE, alarmCode != ALARM_NONE ? 99 : 1);
   mb.Hreg(REG_STAT_ERROR, static_cast<uint16_t>(alarmCode));
+  mb.Hreg(REG_MAN_TEMPERATURE_C, (cookTemperatureX10 + 5) / 10);
+  mb.Hreg(REG_FILL_CONTROL, fillValveOn ? 0 : 1);
   mb.Hreg(REG_LOWER_TIME_MS, clampU16(lowerTimeMs));
   mb.Hreg(REG_RAISE_FULL_TIME_MS, clampU16(raiseFullTimeMs));
   mb.Hreg(REG_RAISE_BEFORE_SHAKE_MS, clampU16(raiseBeforeShakeTimeMs));
@@ -1442,11 +1598,11 @@ void syncModbusRegistersFromState() {
   mb.Hreg(REG_SHAKE_COUNT, shakeCount);
   mb.Hreg(REG_VALVE_CONTROL, valveStatusBits());
   uint16_t temperatureReg = 0x8000;
-  if (!isnan(waterTemperatureC)) {
+  if (temperatureReadValid && !isnan(waterTemperatureC)) {
     temperatureReg = floatToI16Reg(waterTemperatureC, 10.0f);
   }
   mb.Hreg(REG_HEATER_CONTROL, heatingEnabled ? 1 : 0);
-  mb.Hreg(REG_PROTOCOL_VERSION, 6);
+  mb.Hreg(REG_PROTOCOL_VERSION, 7);
   mb.Hreg(REG_COOK_TEMPERATURE_X10, cookTemperatureX10);
   mb.Hreg(REG_THERMOSTAT_HYSTERESIS_X10, thermostatHysteresisX10);
   mb.Hreg(REG_THERMOSTAT_MIN_ON_SECONDS, thermostatMinOnSeconds);
@@ -1454,6 +1610,23 @@ void syncModbusRegistersFromState() {
   mb.Hreg(REG_COOK_READY_DELTA_X10, cookReadyDeltaX10);
   for (uint8_t driveIndex = 0; driveIndex < DRIVE_COUNT; driveIndex++) {
     mb.Hreg(REG_COOK_TIME_BASE + driveIndex, cookCycles[driveIndex].setSeconds);
+    uint16_t basketBase = REG_BASKET_BASE + driveIndex * REG_BASKET_STRIDE;
+    mb.Hreg(basketBase, basketModeStatus(driveIndex));
+    mb.Hreg(basketBase + 1, alarmCode == ALARM_NONE ? 0 : static_cast<uint16_t>(alarmCode));
+    mb.Hreg(basketBase + 6, cookCycles[driveIndex].setSeconds);
+    uint16_t inputBase = INPUT_BASKET_BASE + driveIndex * INPUT_BASKET_STRIDE;
+    uint16_t stage = cookCycles[driveIndex].state;
+    if (alarmCode != ALARM_NONE) {
+      stage = 99;
+    } else if (stage == COOK_RAISING && basketModes[driveIndex] == 12) {
+      stage = 7;
+    } else if (stage == COOK_IDLE && basketModes[driveIndex] == 12) {
+      stage = 7;
+    }
+    mb.Ireg(inputBase, stage);
+    mb.Ireg(inputBase + 1, clampU16((cookCycles[driveIndex].remainingMs + 999) / 1000));
+    mb.Ireg(inputBase + 2, drives[driveIndex].position == POSITION_TOP ? 1 : 0);
+    mb.Ireg(inputBase + 3, drives[driveIndex].position == POSITION_BOTTOM ? 1 : 0);
     mb.Ireg(INPUT_COOK_STATE_BASE + driveIndex, cookCycles[driveIndex].state);
     mb.Ireg(INPUT_COOK_REMAINING_BASE + driveIndex,
             clampU16((cookCycles[driveIndex].remainingMs + 999) / 1000));
@@ -1461,6 +1634,12 @@ void syncModbusRegistersFromState() {
 
   uint64_t uptimeHours = static_cast<uint64_t>(esp_timer_get_time()) / 3600000000ULL;
   mb.Ireg(INPUT_UPTIME_HOURS, uptimeHours > 65535 ? 65535 : static_cast<uint16_t>(uptimeHours));
+  uint64_t heatUs = heaterOnAccumulatedUs;
+  if (heaterOn) {
+    heatUs += static_cast<uint64_t>(esp_timer_get_time()) - heaterOnStartedAtUs;
+  }
+  uint64_t heatHours = heatUs / 3600000000ULL;
+  mb.Ireg(INPUT_HEAT_HOURS, heatHours > 65535 ? 65535 : static_cast<uint16_t>(heatHours));
   for (uint8_t driveIndex = 0; driveIndex < DRIVE_COUNT; driveIndex++) {
     mb.Ireg(INPUT_END_BASE + driveIndex * 2, drives[driveIndex].position == POSITION_TOP ? 1 : 0);
     mb.Ireg(INPUT_END_BASE + driveIndex * 2 + 1, drives[driveIndex].position == POSITION_BOTTOM ? 1 : 0);
@@ -1469,6 +1648,12 @@ void syncModbusRegistersFromState() {
     mb.Ireg(INPUT_RELAY_BASE + channel, relayOn[channel] ? 1 : 0);
   }
   mb.Ireg(INPUT_TEMPERATURE_X10, temperatureReg);
+  mb.Ireg(INPUT_WATER_TEMPERATURE_X10, temperatureReg);
+  mb.Ireg(INPUT_WATER_LEVEL, floatSensorActive ? 1 : 0);
+  mb.Ireg(INPUT_FILL_ACTIVE, fillValveOn ? 0 : 1);
+  mb.Ireg(INPUT_WATER_READY, heaterStartAllowed() && cookTemperatureReady() ? 1 : 0);
+  mb.Ireg(INPUT_HEAT_OPERATION, heatOperationStatus);
+  mb.Ireg(INPUT_HEAT_ERROR, heatOperationError);
   mb.Ireg(INPUT_DALLAS_COUNT, dallasDeviceCount);
   mb.Ireg(INPUT_FLOAT_SENSOR, floatSensorActive ? 1 : 0);
   mb.Ireg(INPUT_VALVE_STATUS, valveStatusBits());
@@ -1477,7 +1662,7 @@ void syncModbusRegistersFromState() {
   mb.Ireg(INPUT_FILL_STATE, fillValveOn ? 1 : 0);
   mb.Ireg(INPUT_DRAIN_STATE, drainValveOn ? 1 : 0);
   mb.Ireg(INPUT_HEATER_STATE, heaterOn ? 1 :
-          (heatingEnabled ? 3 : (heaterInterlockOk() ? 0 : 2)));
+          (heatingEnabled ? 3 : (heaterStartAllowed() ? 0 : 2)));
   uint16_t fillLockSeconds = (valveLockRemainingMs(0) + 999) / 1000;
   uint16_t drainLockSeconds = (valveLockRemainingMs(1) + 999) / 1000;
   mb.Ireg(INPUT_VALVE_LOCK_SECONDS, fillLockSeconds | (drainLockSeconds << 8));
@@ -1511,7 +1696,7 @@ void applyModbusWritableRegisters() {
     return;
   }
   bool requestedHeaterOn = mb.Hreg(REG_HEATER_CONTROL) != 0;
-  if (requestedHeaterOn && !heaterInterlockOk()) {
+  if (requestedHeaterOn && !heatingEnabled && !heaterStartAllowed()) {
     mb.Hreg(REG_COMMAND_RESULT, CMD_RES_INVALID_ARG);
     setHeater(false);
   } else if (requestedHeaterOn != heatingEnabled) {
@@ -1634,9 +1819,23 @@ void handleModbusCommand() {
 }
 
 bool readableHoldingRange(uint16_t address, uint16_t count) {
-  return count > 0 && ((address <= REG_STAT_ERROR && address + count <= REG_STAT_ERROR + 1) ||
-                        (address >= REG_LOWER_TIME_MS &&
-                         static_cast<uint32_t>(address) + count <= REG_COOK_READY_DELTA_X10 + 1));
+  if (count == 0) {
+    return false;
+  }
+  uint32_t end = static_cast<uint32_t>(address) + count;
+  if ((address <= REG_STAT_ERROR && end <= REG_STAT_ERROR + 1) ||
+      (address >= REG_MAN_TEMPERATURE_C && end <= REG_FILL_CONTROL + 1) ||
+      (address >= REG_LOWER_TIME_MS && end <= REG_COOK_READY_DELTA_X10 + 1)) {
+    return true;
+  }
+  for (uint8_t driveIndex = 0; driveIndex < DRIVE_COUNT; driveIndex++) {
+    uint16_t base = REG_BASKET_BASE + driveIndex * REG_BASKET_STRIDE;
+    if ((address >= base && end <= base + 2) ||
+        (address == base + 6 && count == 1)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 bool readableInputRange(uint16_t address, uint16_t count) {
@@ -1644,7 +1843,16 @@ bool readableInputRange(uint16_t address, uint16_t count) {
     return false;
   }
   uint32_t end = static_cast<uint32_t>(address) + count;
-  return (address == INPUT_UPTIME_HOURS && end == 1) ||
+  if (address <= INPUT_HEAT_ERROR && end <= INPUT_HEAT_ERROR + 1) {
+    return true;
+  }
+  for (uint8_t driveIndex = 0; driveIndex < DRIVE_COUNT; driveIndex++) {
+    uint16_t base = INPUT_BASKET_BASE + driveIndex * INPUT_BASKET_STRIDE;
+    if (address >= base && end <= base + 4) {
+      return true;
+    }
+  }
+  return
          (address >= INPUT_END_BASE && end <= INPUT_END_BASE + DRIVE_COUNT * 2) ||
          (address >= INPUT_RELAY_BASE && end <= INPUT_RELAY_BASE + RELAY_CHANNEL_COUNT) ||
          (address >= INPUT_TEMPERATURE_X10 && end <= INPUT_VALVE_LOCK_SECONDS + 1) ||
@@ -1654,9 +1862,6 @@ bool readableInputRange(uint16_t address, uint16_t count) {
 Modbus::ResultCode validateModbusRequest(Modbus::FunctionCode function, const Modbus::RequestData data) {
   uint16_t address = data.reg.address;
   if (function == Modbus::FC_READ_REGS) {
-    if (address <= 6 && static_cast<uint32_t>(address) + data.regCount > 2) {
-      return Modbus::EX_ILLEGAL_VALUE;
-    }
     return readableHoldingRange(address, data.regCount) ? Modbus::EX_SUCCESS : Modbus::EX_ILLEGAL_ADDRESS;
   }
   if (function == Modbus::FC_READ_INPUT_REGS) {
@@ -1673,7 +1878,8 @@ Modbus::ResultCode validateModbusRequest(Modbus::FunctionCode function, const Mo
   }
   uint16_t value = data.regCount;
   if (alarmCode != ALARM_NONE) {
-    if (address != REG_SERVICE_COMMAND || value != CMD_RESET_ALARM) {
+    if (!((address == REG_SERVICE_COMMAND && value == CMD_RESET_ALARM) ||
+          (address == REG_STAT_MODE && value == 1))) {
       return Modbus::EX_SLAVE_DEVICE_BUSY;
     }
     return canResetAlarm() ? Modbus::EX_SUCCESS : Modbus::EX_ILLEGAL_VALUE;
@@ -1681,17 +1887,54 @@ Modbus::ResultCode validateModbusRequest(Modbus::FunctionCode function, const Mo
   if (address == REG_SERVICE_COMMAND && value == CMD_RESET_ALARM) {
     return Modbus::EX_ILLEGAL_VALUE;
   }
-  if (address >= 2 && address <= 6) {
+  if (address >= 2 && address <= 5) {
     return Modbus::EX_ILLEGAL_VALUE;
   }
   if (address == REG_STAT_MODE) {
-    if (value < 11 || value > 16 || mb.Hreg(REG_STAT_MODE) != 1 || anyDriveBusy()) {
+    return value == 1 ? Modbus::EX_SUCCESS : Modbus::EX_ILLEGAL_VALUE;
+  }
+  if (address == REG_MAN_TEMPERATURE_C) {
+    return value >= 30 && value <= 100 ? Modbus::EX_SUCCESS : Modbus::EX_ILLEGAL_VALUE;
+  }
+  if (address == REG_FILL_CONTROL) {
+    if (value > 1) {
       return Modbus::EX_ILLEGAL_VALUE;
     }
-    uint8_t driveIndex = (value - 11) % DRIVE_COUNT;
-    bool canMove = !cookCycleActive(driveIndex) &&
-                   (value <= 13 ? canLower(driveIndex) : canRaise(driveIndex));
-    return canMove ? Modbus::EX_SUCCESS : Modbus::EX_ILLEGAL_VALUE;
+    if (value == 1 && upperSensorValid && upperLevelRawActive) {
+      return Modbus::EX_SUCCESS;
+    }
+    bool currentlyOpen = !fillValveOn;
+    return (value == currentlyOpen || canChangeValve(0, value == 0))
+      ? Modbus::EX_SUCCESS : Modbus::EX_ILLEGAL_VALUE;
+  }
+  for (uint8_t driveIndex = 0; driveIndex < DRIVE_COUNT; driveIndex++) {
+    uint16_t base = REG_BASKET_BASE + driveIndex * REG_BASKET_STRIDE;
+    if (address < base || address > base + 6) {
+      continue;
+    }
+    if (address == base + 6) {
+      return value >= 1 && !cookCycleActive(driveIndex)
+        ? Modbus::EX_SUCCESS : Modbus::EX_ILLEGAL_VALUE;
+    }
+    if (address != base) {
+      return Modbus::EX_ILLEGAL_VALUE;
+    }
+    uint16_t mode = basketModeStatus(driveIndex);
+    if (value == 1) {
+      return !driveBusy(driveIndex) && drives[driveIndex].position == POSITION_TOP &&
+             !cookCycleActive(driveIndex) ? Modbus::EX_SUCCESS : Modbus::EX_ILLEGAL_VALUE;
+    }
+    if (value == 11) {
+      return mode == 1 && canStartCook(driveIndex)
+        ? Modbus::EX_SUCCESS : Modbus::EX_ILLEGAL_VALUE;
+    }
+    if (value == 12) {
+      return mode == 12 || mode == 19 || mode == 1 ||
+             mode == 11 ||
+             (!driveBusy(driveIndex) && canRaise(driveIndex))
+        ? Modbus::EX_SUCCESS : Modbus::EX_ILLEGAL_VALUE;
+    }
+    return Modbus::EX_ILLEGAL_VALUE;
   }
   if (address == REG_STAT_ERROR || address == REG_COMMAND_RESULT || address == REG_PROTOCOL_VERSION) {
     return Modbus::EX_ILLEGAL_VALUE;
@@ -1720,29 +1963,14 @@ Modbus::ResultCode validateModbusRequest(Modbus::FunctionCode function, const Mo
     return Modbus::EX_SUCCESS;
   }
   if (address == REG_HEATER_CONTROL) {
-    return value <= 1 && (value == 0 || heaterInterlockOk()) ? Modbus::EX_SUCCESS : Modbus::EX_ILLEGAL_VALUE;
+    return value <= 1 ? Modbus::EX_SUCCESS : Modbus::EX_ILLEGAL_VALUE;
   }
   if (address == REG_SERVICE_COMMAND) {
-    bool valid = (value == CMD_SAVE_SETTINGS && !anyDriveBusy() && !anyCookCycleActive()) ||
-      (value == CMD_STARTUP_RAISE &&
-      mb.Hreg(REG_COMMAND_DRIVE) >= 1 && mb.Hreg(REG_COMMAND_DRIVE) <= DRIVE_COUNT &&
-      !cookCycleActive(mb.Hreg(REG_COMMAND_DRIVE) - 1) && canRaise(mb.Hreg(REG_COMMAND_DRIVE) - 1));
-    if (value == CMD_START_COOK || value == CMD_CANCEL_COOK) {
-      uint16_t driveArg = mb.Hreg(REG_COMMAND_DRIVE);
-      if (driveArg < 1 || driveArg > DRIVE_COUNT) {
-        return Modbus::EX_ILLEGAL_VALUE;
-      }
-      uint8_t driveIndex = driveArg - 1;
-      bool canCancel = cookCycles[driveIndex].state >= COOK_WAIT_TEMPERATURE &&
-                       cookCycles[driveIndex].state <= COOK_RUNNING;
-      return (value == CMD_START_COOK ? canStartCook(driveIndex) : canCancel)
-               ? Modbus::EX_SUCCESS : Modbus::EX_ILLEGAL_VALUE;
-    }
-    return valid && (value != CMD_STARTUP_RAISE || !anyDriveBusy())
-             ? Modbus::EX_SUCCESS : Modbus::EX_ILLEGAL_VALUE;
+    return value == CMD_SAVE_SETTINGS && !anyDriveBusy() && !anyCookCycleActive()
+      ? Modbus::EX_SUCCESS : Modbus::EX_ILLEGAL_VALUE;
   }
   if (address == REG_COMMAND_DRIVE) {
-    return value >= 1 && value <= DRIVE_COUNT ? Modbus::EX_SUCCESS : Modbus::EX_ILLEGAL_VALUE;
+    return Modbus::EX_ILLEGAL_VALUE;
   }
   if (address == REG_COOK_TEMPERATURE_X10) {
     return value >= 300 && value <= 1000 ? Modbus::EX_SUCCESS : Modbus::EX_ILLEGAL_VALUE;
@@ -1757,14 +1985,60 @@ Modbus::ResultCode validateModbusRequest(Modbus::FunctionCode function, const Mo
     return value <= 30 ? Modbus::EX_SUCCESS : Modbus::EX_ILLEGAL_VALUE;
   }
   if (address >= REG_COOK_TIME_BASE && address < REG_COOK_TIME_BASE + DRIVE_COUNT) {
-    return value >= 1 && value <= 5999 && !cookCycleActive(address - REG_COOK_TIME_BASE)
+    return value >= 1 && !cookCycleActive(address - REG_COOK_TIME_BASE)
              ? Modbus::EX_SUCCESS : Modbus::EX_ILLEGAL_VALUE;
   }
   return Modbus::EX_ILLEGAL_ADDRESS;
 }
 
 Modbus::ResultCode onModbusRequestSuccess(Modbus::FunctionCode function, const Modbus::RequestData data) {
-  if (function == Modbus::FC_WRITE_REG && data.reg.address == REG_VALVE_CONTROL) {
+  if (function != Modbus::FC_WRITE_REG) {
+    return Modbus::EX_SUCCESS;
+  }
+  uint16_t address = data.reg.address;
+  uint16_t value = data.regCount;
+  if (address == REG_STAT_MODE && alarmCode != ALARM_NONE) {
+    resetAlarm();
+  } else if (address == REG_MAN_TEMPERATURE_C) {
+    cookTemperatureX10 = value * 10;
+    if (heaterOn && !anyCookRunning() && isfinite(waterTemperatureC) &&
+        waterTemperatureC * 10.0f >= cookTemperatureX10) {
+      setHeaterContactor(false);
+    }
+  } else if (address == REG_HEATER_CONTROL) {
+    requestHeatOperation(value != 0);
+  } else if (address == REG_FILL_CONTROL) {
+    if (value != static_cast<uint16_t>(!fillValveOn) &&
+        !(value == 1 && upperSensorValid && upperLevelRawActive)) {
+      requestValveState(0, value == 0);
+    }
+  } else if (address >= REG_BASKET_BASE &&
+             address < REG_BASKET_BASE + DRIVE_COUNT * REG_BASKET_STRIDE) {
+    uint8_t driveIndex = (address - REG_BASKET_BASE) / REG_BASKET_STRIDE;
+    uint16_t offset = (address - REG_BASKET_BASE) % REG_BASKET_STRIDE;
+    if (offset == 6) {
+      cookCycles[driveIndex].setSeconds = value;
+    } else if (offset == 0 && value == 1) {
+      cookCycles[driveIndex].state = COOK_IDLE;
+      cookCycles[driveIndex].remainingMs = 0;
+      basketModes[driveIndex] = 1;
+    } else if (offset == 0 && value == 11) {
+      startCook(driveIndex);
+    } else if (offset == 0 && value == 12) {
+      CookState state = cookCycles[driveIndex].state;
+      if (state >= COOK_WAIT_TEMPERATURE && state <= COOK_RUNNING) {
+        cancelCook(driveIndex);
+      } else if (state != COOK_RAISING && basketModeStatus(driveIndex) != 12 &&
+                 canRaise(driveIndex)) {
+        cookCycles[driveIndex].remainingMs = 0;
+        basketModes[driveIndex] = 12;
+        startStartupRaiseSequence(driveIndex);
+      } else if (drives[driveIndex].position == POSITION_TOP) {
+        cookCycles[driveIndex].remainingMs = 0;
+        basketModes[driveIndex] = 19;
+      }
+    }
+  } else if (address == REG_VALVE_CONTROL) {
     uint16_t value = data.regCount;
     bool fillRequested = (value & 1U) != 0;
     bool drainRequested = (value & 2U) != 0;
@@ -1774,31 +2048,23 @@ Modbus::ResultCode onModbusRequestSuccess(Modbus::FunctionCode function, const M
     if (drainRequested != drainValveOn) {
       requestValveState(1, drainRequested);
     }
-  } else if (function == Modbus::FC_WRITE_REG && data.reg.address == REG_STAT_MODE) {
-    uint16_t value = data.regCount;
-    uint8_t driveIndex = (value - 11) % DRIVE_COUNT;
-    if (value <= 13) {
-      startLowerSequence(driveIndex);
-    } else {
-      startRaiseSequence(driveIndex);
-    }
-  } else if (function == Modbus::FC_WRITE_REG && data.reg.address == REG_COOK_TEMPERATURE_X10) {
+  } else if (address == REG_COOK_TEMPERATURE_X10) {
     cookTemperatureX10 = data.regCount;
-    if (heaterOn && isfinite(waterTemperatureC) &&
+    if (heaterOn && !anyCookRunning() && isfinite(waterTemperatureC) &&
         waterTemperatureC * 10.0f >= cookTemperatureX10) {
       setHeaterContactor(false);
     }
-  } else if (function == Modbus::FC_WRITE_REG && data.reg.address == REG_THERMOSTAT_HYSTERESIS_X10) {
+  } else if (address == REG_THERMOSTAT_HYSTERESIS_X10) {
     thermostatHysteresisX10 = data.regCount;
-  } else if (function == Modbus::FC_WRITE_REG && data.reg.address == REG_THERMOSTAT_MIN_ON_SECONDS) {
+  } else if (address == REG_THERMOSTAT_MIN_ON_SECONDS) {
     thermostatMinOnSeconds = data.regCount;
-  } else if (function == Modbus::FC_WRITE_REG && data.reg.address == REG_THERMOSTAT_MIN_OFF_SECONDS) {
+  } else if (address == REG_THERMOSTAT_MIN_OFF_SECONDS) {
     thermostatMinOffSeconds = data.regCount;
-  } else if (function == Modbus::FC_WRITE_REG && data.reg.address == REG_COOK_READY_DELTA_X10) {
+  } else if (address == REG_COOK_READY_DELTA_X10) {
     cookReadyDeltaX10 = data.regCount;
-  } else if (function == Modbus::FC_WRITE_REG && data.reg.address >= REG_COOK_TIME_BASE &&
-             data.reg.address < REG_COOK_TIME_BASE + DRIVE_COUNT) {
-    cookCycles[data.reg.address - REG_COOK_TIME_BASE].setSeconds = data.regCount;
+  } else if (address >= REG_COOK_TIME_BASE &&
+             address < REG_COOK_TIME_BASE + DRIVE_COUNT) {
+    cookCycles[address - REG_COOK_TIME_BASE].setSeconds = value;
   }
   return Modbus::EX_SUCCESS;
 }
@@ -1860,10 +2126,11 @@ String statusJson() {
   json += "\"autoFillTimeoutFault\":" + String(fillTimeoutFault ? "true" : "false") + ",";
   json += "\"fillTimeoutFault\":" + String(fillTimeoutFault ? static_cast<uint8_t>(alarmCode) : 0) + ",";
   json += "\"autoFillNextCheckSeconds\":" + String(autoFillNextCheckSeconds(millis())) + ",";
-  json += "\"heaterAllowed\":" + String(heaterInterlockOk() ? "true" : "false") + ",";
+  json += "\"heaterAllowed\":" + String(heaterStartAllowed() ? "true" : "false") + ",";
   json += "\"inputRaw\":" + String(inputExpanderRaw) + ",";
   json += "\"temperatureC\":";
-  json += isnan(waterTemperatureC) ? "null" : String(waterTemperatureC, 2);
+  json += (!temperatureReadValid || isnan(waterTemperatureC))
+    ? "null" : String(waterTemperatureC, 2);
   json += ",";
   json += "\"dallasDeviceCount\":" + String(dallasDeviceCount) + ",";
   json += "\"fillValveOn\":" + String(fillValveOn ? "true" : "false") + ",";
@@ -2014,9 +2281,13 @@ String generateHTML() {
     <section id="alarm-panel" class="panel">
       <h2>Аварийный статус</h2>
       <div class="status" id="alarm-text" role="status">Загрузка состояния...</div>
-      <form id="alarm-reset-form" action="/alarm/reset" method="post">
-        <button id="alarm-reset" type="submit" disabled>Сбросить аварию</button>
-      </form>
+      <details id="alarm-reset-confirm">
+        <summary>Сбросить аварию</summary>
+        <div class="status">Подтвердите сброс: слив закроется, ТЭН останется выключенным.</div>
+        <form id="alarm-reset-form" action="/alarm/reset" method="post">
+          <button id="alarm-reset" type="submit">Да, сбросить аварию</button>
+        </form>
+      </details>
       <div class="status" id="alarm-reset-hint">Сброс доступен после устранения причины и подъёма корзин.</div>
       <div id="alarm-reset-message" role="status"></div>
     </section>
@@ -2100,13 +2371,13 @@ String generateHTML() {
   html += heaterOn ? "on" : "off";
   html += R"rawliteral(</b></div>
       <div class="status">&#1041;&#1083;&#1086;&#1082;&#1080;&#1088;&#1086;&#1074;&#1082;&#1072;: <b id="heater-interlock">)rawliteral";
-  html += heaterInterlockOk() ? "ready" : "blocked";
+  html += heaterStartAllowed() ? "ready" : "blocked";
   html += R"rawliteral(</b></div>
       <div class="buttons">
         <form action="/heater" method="post">
           <input type="hidden" name="state" value="1">
           <button id="heater-enable" class="heater-on" type="submit" )rawliteral";
-  if (!heaterInterlockOk()) {
+  if (!heaterStartAllowed()) {
     html += "disabled";
   }
   html += R"rawliteral(>&#1042;&#1082;&#1083;&#1102;&#1095;&#1080;&#1090;&#1100; &#1058;&#1069;&#1053;</button>
@@ -2219,9 +2490,9 @@ String generateHTML() {
           <input type="hidden" name="drive" value=")rawliteral";
     html += String(i);
     html += R"rawliteral(">
-          <label>Время варки, с (1–5999): <input class="cook-time-input" id="cook-time-)rawliteral";
+          <label>Время варки, с (1–65535): <input class="cook-time-input" id="cook-time-)rawliteral";
     html += String(i);
-    html += R"rawliteral(" name="seconds" type="number" min="1" max="5999" value=")rawliteral";
+    html += R"rawliteral(" name="seconds" type="number" min="1" max="65535" value=")rawliteral";
     html += String(cookCycles[i].setSeconds);
     html += R"rawliteral("></label>
           <button id="cook-save-)rawliteral";
@@ -2450,12 +2721,12 @@ String generateHTML() {
 
     document.getElementById('alarm-reset-form').addEventListener('submit', async (event) => {
       event.preventDefault();
-      if (!window.confirm('Сбросить аварию? Убедитесь, что причина устранена.')) return;
       const message = document.getElementById('alarm-reset-message');
       try {
         const response = await fetch('/alarm/reset', { method: 'POST', cache: 'no-store' });
         message.textContent = response.ok ? 'Авария сброшена. Дождитесь закрытия кранов.' : await response.text();
         message.style.color = response.ok ? 'var(--up)' : 'var(--down)';
+        if (response.ok) document.getElementById('alarm-reset-confirm').open = false;
         await refreshStatus();
       } catch (error) {
         message.textContent = 'Нет связи с устройством';
@@ -2595,8 +2866,8 @@ void handleCookTime() {
   }
   String text = server.arg("seconds");
   long seconds = text.toInt();
-  if (seconds < 1 || seconds > 5999 || text != String(seconds) || cookCycleActive(driveIndex)) {
-    server.send(409, "text/plain; charset=UTF-8", "Время 1–5999 секунд; сценарий должен быть остановлен");
+  if (seconds < 1 || seconds > 65535 || text != String(seconds) || cookCycleActive(driveIndex)) {
+    server.send(409, "text/plain; charset=UTF-8", "Время 1–65535 секунд; сценарий должен быть остановлен");
     return;
   }
   cookCycles[driveIndex].setSeconds = static_cast<uint16_t>(seconds);
@@ -2658,7 +2929,8 @@ void handleCookTemperature() {
   thermostatMinOnSeconds = minimumOn;
   thermostatMinOffSeconds = minimumOff;
   cookReadyDeltaX10 = readyDelta;
-  if (heaterOn && isfinite(waterTemperatureC) && waterTemperatureC * 10.0f >= target) {
+  if (heaterOn && !anyCookRunning() && isfinite(waterTemperatureC) &&
+      waterTemperatureC * 10.0f >= target) {
     setHeaterContactor(false);
   }
   server.send(204, "text/plain", "");
@@ -2745,11 +3017,11 @@ void handleHeater() {
     return;
   }
   bool enabled = server.arg("state") == "1";
-  if (enabled && !heaterInterlockOk()) {
+  if (enabled && !heaterStartAllowed()) {
     server.send(409, "text/plain; charset=UTF-8", "Нагрев запрещён: закройте слив, проверьте уровень воды и датчик Dallas");
     return;
   }
-  setHeater(enabled);
+  requestHeatOperation(enabled);
   server.send(204, "text/plain", "");
 }
 
@@ -2823,13 +3095,14 @@ void setup() {
   WiFi.softAP(ap_ssid, ap_password);
   delay(200);
   mb.server(MODBUS_TCP_PORT);
-  mb.addHreg(REG_STAT_MODE, 1, 2);
+  mb.addHreg(REG_STAT_MODE, 1, REG_FILL_CONTROL + 1);
+  for (uint8_t driveIndex = 0; driveIndex < DRIVE_COUNT; driveIndex++) {
+    mb.addHreg(REG_BASKET_BASE + driveIndex * REG_BASKET_STRIDE, 0, 7);
+    mb.addIreg(INPUT_BASKET_BASE + driveIndex * INPUT_BASKET_STRIDE, 0, 4);
+  }
   mb.addHreg(REG_LOWER_TIME_MS, 0, REG_COOK_READY_DELTA_X10 - REG_LOWER_TIME_MS + 1);
-  mb.addIreg(INPUT_UPTIME_HOURS);
-  mb.addIreg(INPUT_END_BASE, 0, DRIVE_COUNT * 2);
-  mb.addIreg(INPUT_RELAY_BASE, 0, RELAY_CHANNEL_COUNT);
-  mb.addIreg(INPUT_TEMPERATURE_X10, 0, INPUT_VALVE_LOCK_SECONDS - INPUT_TEMPERATURE_X10 + 1);
-  mb.addIreg(INPUT_DRIVE_BASE, 0, INPUT_LEARNED_CYCLES - INPUT_DRIVE_BASE + 1);
+  mb.addIreg(INPUT_UPTIME_HOURS, 0, INPUT_HEAT_ERROR + 1);
+  mb.addIreg(INPUT_END_BASE, 0, INPUT_LEARNED_CYCLES - INPUT_END_BASE + 1);
   mb.onRequest(validateModbusRequest);
   mb.onRequestSuccess(onModbusRequestSuccess);
   modbusReady = true;
@@ -2895,8 +3168,11 @@ void loop() {
 
   uint32_t nowMs = millis();
   updateDallasTemperature(nowMs);
-  if (alarmCode == ALARM_NONE && nowMs - temperatureMonitoringStartedMs >= TEMPERATURE_STALE_MS &&
-      (lastValidTemperatureMs == 0 || nowMs - lastValidTemperatureMs > TEMPERATURE_STALE_MS)) {
+  uint32_t lastTemperatureMs = lastValidTemperatureMs == 0
+    ? temperatureMonitoringStartedMs : lastValidTemperatureMs;
+  bool temperatureTimedOut = nowMs - lastTemperatureMs >= TEMPERATURE_ALARM_TIMEOUT_MS;
+  if (alarmCode == ALARM_NONE && temperatureTimedOut) {
+    temperatureReadValid = false;
     waterTemperatureC = NAN;
     thermalAnticipation.resetSamples();
     enterAlarm(ALARM_DALLAS_BUS);
@@ -2911,6 +3187,7 @@ void loop() {
   for (uint8_t i = 0; i < DRIVE_COUNT; i++) {
     updateCookCycle(i, nowMs);
   }
+  updateHeatOperation();
   mb.task();
   dnsServer.processNextRequest();
   handleModbusCommand();
